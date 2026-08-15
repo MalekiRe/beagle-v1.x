@@ -149,6 +149,13 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
                 _accelerators[i].DevCommands = _accelerators[i].Accelerator.Allocate1D<Command>(_accelerators[i].MaxDeviceCommandBufferSize);
                 _accelerators[i].DevRewards = _accelerators[i].Accelerator.Allocate1D<int>(_accelerators[i].ScriptStarts.Length);
 
+                //Patch K1: second parity set for batch pipelining
+                _accelerators[i].ScriptStarts2 = new int[_accelerators[i].ScriptStarts.Length];
+                _accelerators[i].AllCommands2 = new Command[_accelerators[i].MaxDeviceCommandBufferSize];
+                _accelerators[i].DevScriptStarts2 = _accelerators[i].Accelerator.Allocate1D<int>(_accelerators[i].ScriptStarts.Length);
+                _accelerators[i].DevCommands2 = _accelerators[i].Accelerator.Allocate1D<Command>(_accelerators[i].MaxDeviceCommandBufferSize);
+                _accelerators[i].DevRewards2 = _accelerators[i].Accelerator.Allocate1D<int>(_accelerators[i].ScriptStarts.Length);
+
                 //_accelerators[i].Kernel = _accelerators[i].Accelerator.LoadStreamKernel<byte, uint, ArrayView<int>, ArrayView<Command>, uint, ArrayView<float>, uint, ArrayView<float>, ArrayView<int>, TFitFunc>(MainKernel.Kernel);
                 _accelerators[i].Kernel = _accelerators[i].Accelerator.LoadKernel<uint, ArrayView<int>, ArrayView<Command>, uint, ArrayView<float>, uint, ArrayView<float>, ArrayView<int>, TFitFunc, byte>(MainKernel.Kernel);
             }
@@ -892,8 +899,10 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
         var scoresLogicalLength = 0;
         #endregion
 
-        //Patch A: persistent stream + device buffers; kernel launches stay in-order on one stream and we
-        //synchronize exactly once per batch, right before reading the results back.
+        //Patch A/K1: persistent stream + device buffers. Batches are assembled on the host and queued
+        //with parity-swapped staging (double buffering), so CPU assembly of batch N+1 overlaps GPU
+        //execution of batch N. One stream.Synchronize() after ALL batches, then the rewards are copied
+        //back in order.
         var stream = accelerator.Stream;
         {
             #region Copy stuff that does not change between batches to GPU
@@ -904,11 +913,20 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
             #region Run kernel in batches if needed
             var currentOrganismBatchStartIdx = 0;
             var currentOrganismBatchEndIdx = 0;
-            //var first = true;
+
+            //bookkeeping for the deferred readback (bounded: fine for any realistic batch count)
+            Span<int> batchOrgStarts = stackalloc int[512];
+            Span<int> batchOrgCounts = stackalloc int[512];
+            Span<int> batchParities = stackalloc int[512];
+            var batchCount = 0;
 
             while (currentOrganismBatchStartIdx < organisms.Length)
             {
-                #region Set up batchScriptStarts and batchAllCommands
+                #region Set up batchScriptStarts and batchAllCommands (parity-swapped host staging)
+                var parity = batchCount & 1;
+                var hostStarts = parity == 0 ? accelerator.ScriptStarts : accelerator.ScriptStarts2!;
+                var hostCommands = parity == 0 ? accelerator.AllCommands : accelerator.AllCommands2!;
+
                 var allCommandsIndex = 0;
                 for (var i = currentOrganismBatchStartIdx; i < organisms.Length; i++)
                 {
@@ -918,44 +936,58 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
                         currentOrganismBatchEndIdx--; //roll back
                         break;
                     }
-                    accelerator.ScriptStarts[i - currentOrganismBatchStartIdx] = allCommandsIndex;
+                    hostStarts[i - currentOrganismBatchStartIdx] = allCommandsIndex;
                     for (var j = 0; j < organisms[i]!.Commands.Length; j++)
                     {
-                        accelerator.AllCommands[allCommandsIndex++] = organisms[i]!.Commands[j];
+                        hostCommands[allCommandsIndex++] = organisms[i]!.Commands[j];
                     }
                 }
 
                 var batchOrganismCount = currentOrganismBatchEndIdx + 1 - currentOrganismBatchStartIdx;
                 Debug.Assert(batchOrganismCount > 0);
-                var batchScriptStarts = new Span<int>(accelerator.ScriptStarts, 0, batchOrganismCount); //scriptStarts[..batchOrganismCount];
-                var batchAllCommands = new Span<Command>(accelerator.AllCommands, 0, allCommandsIndex); //_allCommands[..allCommandsIndex];
+                var batchScriptStarts = new Span<int>(hostStarts, 0, batchOrganismCount);
+                var batchAllCommands = new Span<Command>(hostCommands, 0, allCommandsIndex);
 
                 currentOrganismBatchStartIdx = currentOrganismBatchEndIdx + 1;
                 #endregion
 
-                #region Copy stuff that changes to persistent GPU buffers
-                var devScriptStartsView = accelerator.DevScriptStarts.View.SubView(0, batchOrganismCount);
-                var devAllCommandsView = accelerator.DevCommands.View.SubView(0, allCommandsIndex);
-                var devRewardsView = accelerator.DevRewards.View.SubView(0, batchOrganismCount);
+                #region Copy stuff that changes to persistent GPU buffers (parity-swapped)
+                var devStarts = parity == 0 ? accelerator.DevScriptStarts : accelerator.DevScriptStarts2;
+                var devCommands = parity == 0 ? accelerator.DevCommands : accelerator.DevCommands2;
+                var devRewards = parity == 0 ? accelerator.DevRewards : accelerator.DevRewards2;
+
+                var devScriptStartsView = devStarts.View.SubView(0, batchOrganismCount);
+                var devAllCommandsView = devCommands.View.SubView(0, allCommandsIndex);
+                var devRewardsView = devRewards.View.SubView(0, batchOrganismCount);
                 devScriptStartsView.CopyFromCPU(stream, batchScriptStarts);
                 devAllCommandsView.CopyFromCPU(stream, batchAllCommands);
                 if (!FitFunc.UseCorrelationFit) devRewardsView.MemSetToZero(stream);
                 #endregion
 
-                #region Execute Kernel (single launch per batch; rounds are gone - Patch A keeps semantics via GroupSize==ExperimentsPerGeneration)
+                #region Execute Kernel (single launch per batch; same-stream ordering preserves semantics)
                 var currentGroupSize = Math.Min(accelerator.GroupSize, MLSetup.Current.ExperimentsPerGeneration);
                 var launchDimension = new KernelConfig(new Index1D(batchScriptStarts.Length), new Index1D((int)currentGroupSize));
 
                 accelerator.Kernel(stream, launchDimension, MLSetup.Current.ExperimentsPerGeneration, devScriptStartsView, devAllCommandsView, 0, accelerator.AllInputs.View, (uint)_inputLabels.Length, accelerator.CorrectOutputs.View, devRewardsView, FitFunc, _useFastMath);
                 #endregion
 
-                #region Get and return the results
-                stream.Synchronize();
-                var grossRewardsThisAcceleratorThisBatch = grossRewardsThisAccelerator.Slice(scoresLogicalLength, batchOrganismCount);
-                devRewardsView.CopyToCPU(stream, grossRewardsThisAcceleratorThisBatch);
+                batchOrgStarts[batchCount] = scoresLogicalLength;
+                batchOrgCounts[batchCount] = batchOrganismCount;
+                batchParities[batchCount] = parity;
+                batchCount++;
                 scoresLogicalLength += batchOrganismCount;
-                #endregion
             }
+            #endregion
+
+            #region Read back all batches after a single synchronization
+            stream.Synchronize();
+            for (var b = 0; b < batchCount; b++)
+            {
+                var devRewards = batchParities[b] == 0 ? accelerator.DevRewards : accelerator.DevRewards2;
+                var dest = grossRewardsThisAccelerator.Slice(batchOrgStarts[b], batchOrgCounts[b]);
+                devRewards.View.SubView(0, batchOrgCounts[b]).CopyToCPU(stream, dest);
+            }
+            stream.Synchronize(); //ensure the queued copy-backs are complete before the caller reads the scores
             #endregion
         }
     }

@@ -17,6 +17,9 @@ public class AcceleratorInfo<TFitFunc> : IDisposable where TFitFunc : struct, IF
         DevScriptStarts.Dispose();
         DevCommands.Dispose();
         DevRewards.Dispose();
+        DevScriptStarts2.Dispose();
+        DevCommands2.Dispose();
+        DevRewards2.Dispose();
     }
     #endregion 
 
@@ -28,6 +31,8 @@ public class AcceleratorInfo<TFitFunc> : IDisposable where TFitFunc : struct, IF
     public long MaxDeviceCommandBufferSize { get; set; }
     public Command[] AllCommands { get; set; } = null!;
     public int[] ScriptStarts { get; set; } = null!;
+    public Command[]? AllCommands2 { get; set; }
+    public int[]? ScriptStarts2 { get; set; }
 
     public MemoryBuffer1D<float, Stride1D.Dense> AllInputs { get; set; } = null!;
     public MemoryBuffer1D<float, Stride1D.Dense> CorrectOutputs { get; set; } = null!;
@@ -37,6 +42,9 @@ public class AcceleratorInfo<TFitFunc> : IDisposable where TFitFunc : struct, IF
     public MemoryBuffer1D<int, Stride1D.Dense> DevScriptStarts { get; set; } = null!;
     public MemoryBuffer1D<Command, Stride1D.Dense> DevCommands { get; set; } = null!;
     public MemoryBuffer1D<int, Stride1D.Dense> DevRewards { get; set; } = null!;
+    public MemoryBuffer1D<int, Stride1D.Dense> DevScriptStarts2 { get; set; } = null!;
+    public MemoryBuffer1D<Command, Stride1D.Dense> DevCommands2 { get; set; } = null!;
+    public MemoryBuffer1D<int, Stride1D.Dense> DevRewards2 { get; set; } = null!;
 
     public Action<AcceleratorStream, KernelConfig, uint, ArrayView<int>, ArrayView<Command>, uint, ArrayView<float>, uint, ArrayView<float>, ArrayView<int>, TFitFunc, byte> Kernel { get; set; } = null!;
     #endregion
