@@ -41,9 +41,21 @@ public static class MainKernel
         //execute commands
         var inputs = allInputs.SubView((uint)((groupStart + experimentIdx) * inputsCount), inputsCount);
         var commands = allCommands.SubView(myScriptStart, myScriptLength);
+
+        //Patch J1: the script is identical for every thread in the block (one block = one organism),
+        //so stage it into shared memory once and execute from shared instead of re-fetching every
+        //command from global memory in all 512 threads.
+        var sharedCommands = SharedMemory.Allocate<Command>(BConfig.MaxScriptLength);
+        for (var i = (int)Group.IdxX; i < (int)myScriptLength; i += (int)Group.DimX)
+        {
+            sharedCommands[i] = commands[i];
+        }
+        Group.Barrier();
+        var commandsLocal = sharedCommands.SubView(0, myScriptLength);
+
         var codeMachine = new CodeMachine();
         codeMachine.FastMath = fastMath != 0;
-        var output = codeMachine.RunCommands(inputs, commands);
+        var output = codeMachine.RunCommands(inputs, commandsLocal);
 
         //get correct output
         var correctOutput = correctOutputs[groupStart + experimentIdx];
