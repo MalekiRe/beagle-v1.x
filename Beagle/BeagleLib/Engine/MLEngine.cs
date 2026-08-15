@@ -1471,7 +1471,7 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
 
     protected bool TrainingLoopBody()
     {
-        //Patch M1: intra-generation software pipeline (BEAGLE_PIPELINE=1/2)
+        //Patch M3: single-launch pipeline is the default path on this branch
         if (Pipelined &&
             !(MLSetup.Current.TotalBirthsToResetColonyIfNoProgress > 0 &&
               _totalBirths - _totalBirthAtLastMostAccurateOrganismSinceLastColonyResetUpdate >= MLSetup.Current.TotalBirthsToResetColonyIfNoProgress))
@@ -2563,10 +2563,9 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
 
     #region Cached Fit Function
     protected readonly byte _useFastMath = Environment.GetEnvironmentVariable("BEAGLE_FAST_MATH") == "1" ? (byte)1 : (byte)0;
-    //Patch M1: intra-generation software pipeline (BEAGLE_PIPELINE=1 two-round; =2 single-launch M3)
-    private static readonly string PipelineMode = Environment.GetEnvironmentVariable("BEAGLE_PIPELINE") ?? "";
-    private bool Pipelined => PipelineMode is "1" or "true" or "2";
-    private bool UseSingleLaunchPipeline => PipelineMode == "2";
+    //Patch M3 (default on this branch): single-kernel-launch pipeline is the normal path - no flags.
+    private bool Pipelined => true;
+    private bool UseSingleLaunchPipeline => true;
     private volatile int _halfSplit;
     private Thread? _pipelineWorker;                 //patch M2: persistent worker for the births half
     private Thread? _pipelineWorker2;                //patch M2: second worker for the other half
