@@ -72,7 +72,7 @@ public class KernelEquivalenceTests
         using var context = Context.Create(builder => builder.Default().EnableAlgorithms());
         var device = context.Devices.FirstOrDefault(d => d.AcceleratorType == AcceleratorType.Cuda) ?? context.Devices.First();
         using var acc = device.CreateAccelerator(context);
-        var kernel = acc.LoadKernel<uint, ArrayView<int>, ArrayView<Command>, uint, ArrayView<float>, uint, ArrayView<float>, ArrayView<int>, StdFitFunc>(MainKernel.Kernel);
+        var kernel = acc.LoadKernel<uint, ArrayView<int>, ArrayView<Command>, uint, ArrayView<float>, uint, ArrayView<float>, ArrayView<int>, StdFitFunc, byte>(MainKernel.Kernel);
 
         var scriptStarts = new int[organismCount];
         var allCommands = new List<Command>();
@@ -91,7 +91,7 @@ public class KernelEquivalenceTests
 
         dRewards.View.MemSetToZero(stream);
         kernel(stream, new KernelConfig(new Index1D(organismCount), new Index1D((int)Experiments)), Experiments,
-               dScriptStarts.View, dCommands.View, 0u, dInputs.View, InputsCount, dCorrect.View, dRewards.View, new StdFitFunc());
+               dScriptStarts.View, dCommands.View, 0u, dInputs.View, InputsCount, dCorrect.View, dRewards.View, new StdFitFunc(), (byte)0);
         stream.Synchronize();
         var gpuRewards = new int[organismCount];
         dRewards.View.CopyToCPU(stream, gpuRewards);
@@ -168,7 +168,7 @@ public class KernelEquivalenceTests
         using var context = Context.Create(builder => builder.Default().EnableAlgorithms());
         var device = context.Devices.FirstOrDefault(d => d.AcceleratorType == AcceleratorType.Cuda) ?? context.Devices.First();
         using var acc = device.CreateAccelerator(context);
-        var kernel = acc.LoadKernel<uint, ArrayView<int>, ArrayView<Command>, uint, ArrayView<float>, uint, ArrayView<float>, ArrayView<int>, StdFitFunc>(MainKernel.Kernel);
+        var kernel = acc.LoadKernel<uint, ArrayView<int>, ArrayView<Command>, uint, ArrayView<float>, uint, ArrayView<float>, ArrayView<int>, StdFitFunc, byte>(MainKernel.Kernel);
 
         var scriptStarts = new int[organismCount];
         var allCommands = new List<Command>();
@@ -187,7 +187,7 @@ public class KernelEquivalenceTests
 
         dRewards.View.MemSetToZero(stream);
         kernel(stream, new KernelConfig(new Index1D(organismCount), new Index1D((int)Experiments)), Experiments,
-               dScriptStarts.View, dCommands.View, 0u, dInputs.View, InputsCount, dCorrect.View, dRewards.View, new StdFitFunc());
+               dScriptStarts.View, dCommands.View, 0u, dInputs.View, InputsCount, dCorrect.View, dRewards.View, new StdFitFunc(), (byte)0);
         stream.Synchronize();
         var gpuRewards = new int[organismCount];
         dRewards.View.CopyToCPU(stream, gpuRewards);
@@ -306,7 +306,7 @@ public class KernelEquivalenceTests
         using var context = Context.Create(builder => builder.Default().EnableAlgorithms());
         var device = context.Devices.FirstOrDefault(d => d.AcceleratorType == AcceleratorType.Cuda) ?? context.Devices.First();
         using var acc = device.CreateAccelerator(context);
-        var kernel = acc.LoadKernel<uint, ArrayView<int>, ArrayView<Command>, uint, ArrayView<float>, uint, ArrayView<float>, ArrayView<int>, TFitFunc>(MainKernel.Kernel);
+        var kernel = acc.LoadKernel<uint, ArrayView<int>, ArrayView<Command>, uint, ArrayView<float>, uint, ArrayView<float>, ArrayView<int>, TFitFunc, byte>(MainKernel.Kernel);
 
         var scriptStarts = new int[organismCount];
         var allCommands = new List<Command>();
@@ -323,7 +323,7 @@ public class KernelEquivalenceTests
         var stream = acc.DefaultStream;
         dRewards.View.MemSetToZero(stream);
         kernel(stream, new KernelConfig(new Index1D(organismCount), new Index1D((int)Experiments)), Experiments,
-               dScriptStarts.View, dCommands.View, 0u, dInputs.View, InputsCount, dCorrect.View, dRewards.View, fitFunc);
+               dScriptStarts.View, dCommands.View, 0u, dInputs.View, InputsCount, dCorrect.View, dRewards.View, fitFunc, (byte)0);
         stream.Synchronize();
         var gpuRewards = new int[organismCount];
         dRewards.View.CopyToCPU(stream, gpuRewards);

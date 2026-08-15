@@ -150,7 +150,7 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
                 _accelerators[i].DevRewards = _accelerators[i].Accelerator.Allocate1D<int>(_accelerators[i].ScriptStarts.Length);
 
                 //_accelerators[i].Kernel = _accelerators[i].Accelerator.LoadStreamKernel<byte, uint, ArrayView<int>, ArrayView<Command>, uint, ArrayView<float>, uint, ArrayView<float>, ArrayView<int>, TFitFunc>(MainKernel.Kernel);
-                _accelerators[i].Kernel = _accelerators[i].Accelerator.LoadKernel<uint, ArrayView<int>, ArrayView<Command>, uint, ArrayView<float>, uint, ArrayView<float>, ArrayView<int>, TFitFunc>(MainKernel.Kernel);
+                _accelerators[i].Kernel = _accelerators[i].Accelerator.LoadKernel<uint, ArrayView<int>, ArrayView<Command>, uint, ArrayView<float>, uint, ArrayView<float>, ArrayView<int>, TFitFunc, byte>(MainKernel.Kernel);
             }
             #endregion
 
@@ -946,7 +946,7 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
                 var currentGroupSize = Math.Min(accelerator.GroupSize, MLSetup.Current.ExperimentsPerGeneration);
                 var launchDimension = new KernelConfig(new Index1D(batchScriptStarts.Length), new Index1D((int)currentGroupSize));
 
-                accelerator.Kernel(stream, launchDimension, MLSetup.Current.ExperimentsPerGeneration, devScriptStartsView, devAllCommandsView, 0, accelerator.AllInputs.View, (uint)_inputLabels.Length, accelerator.CorrectOutputs.View, devRewardsView, FitFunc);
+                accelerator.Kernel(stream, launchDimension, MLSetup.Current.ExperimentsPerGeneration, devScriptStartsView, devAllCommandsView, 0, accelerator.AllInputs.View, (uint)_inputLabels.Length, accelerator.CorrectOutputs.View, devRewardsView, FitFunc, _useFastMath);
                 #endregion
 
                 #region Get and return the results
@@ -1382,6 +1382,7 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
     #endregion
 
     #region Cached Fit Function
+    protected readonly byte _useFastMath = Environment.GetEnvironmentVariable("BEAGLE_FAST_MATH") == "1" ? (byte)1 : (byte)0;
     public TFitFunc FitFunc
     {
         get

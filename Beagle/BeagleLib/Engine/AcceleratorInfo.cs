@@ -38,6 +38,6 @@ public class AcceleratorInfo<TFitFunc> : IDisposable where TFitFunc : struct, IF
     public MemoryBuffer1D<Command, Stride1D.Dense> DevCommands { get; set; } = null!;
     public MemoryBuffer1D<int, Stride1D.Dense> DevRewards { get; set; } = null!;
 
-    public Action<AcceleratorStream, KernelConfig, uint, ArrayView<int>, ArrayView<Command>, uint, ArrayView<float>, uint, ArrayView<float>, ArrayView<int>, TFitFunc> Kernel { get; set; } = null!;
+    public Action<AcceleratorStream, KernelConfig, uint, ArrayView<int>, ArrayView<Command>, uint, ArrayView<float>, uint, ArrayView<float>, ArrayView<int>, TFitFunc, byte> Kernel { get; set; } = null!;
     #endregion
 }

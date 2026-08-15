@@ -7,6 +7,8 @@ namespace BeagleLib.VM;
 
 public struct CodeMachine
 {
+    public bool FastMath { get; set; }
+
     #region Methods
     [NotInsideKernel]
     public float RunCommands(float[] inputsArr, Command[] commands)
@@ -160,7 +162,7 @@ public struct CodeMachine
     private void ExecuteSqrt()
     {
         var x = StackPop();
-        x = MathF.Sqrt(x);
+        x = MathF.Sqrt(x); //sqrt is a hardware instruction; no need for fast-math variant
         StackPush(x);
     }
     
@@ -274,7 +276,8 @@ public struct CodeMachine
     private void ExecuteLn()
     {
         var x = StackPop();
-        x = MathF.Log(x);
+        if (FastMath) x = MathFast.Log(x);
+        else x = MathF.Log(x);
         StackPush(x);
     }
     
@@ -282,7 +285,8 @@ public struct CodeMachine
     private void ExecuteSin()
     {
         var x = StackPop();
-        x = MathF.Sin(x);
+        if (FastMath) x = MathFast.Sin(x);
+        else x = MathF.Sin(x);
         StackPush(x);
     }
 
@@ -290,7 +294,8 @@ public struct CodeMachine
     private void ExecuteCos()
     {
         var x = StackPop();
-        x = MathF.Cos(x);
+        if (FastMath) x = MathFast.Cos(x);
+        else x = MathF.Cos(x);
         StackPush(x);
     }
 
@@ -298,8 +303,8 @@ public struct CodeMachine
     private void ExecuteTan()
     {
         var x = StackPop();
-        //x = MathF.Tan(x);
-        x = MathF.Sin(x) / MathF.Cos(x);
+        if (FastMath) x = MathFast.Tan(x);
+        else x = MathF.Sin(x) / MathF.Cos(x);
         StackPush(x);
     }
 
@@ -331,7 +336,8 @@ public struct CodeMachine
     private void ExecuteTanh()
     {
         var x = StackPop();
-        x = MathF.Tanh(x);
+        if (FastMath) x = MathFast.Tanh(x);
+        else x = MathF.Tanh(x);
         StackPush(x);
     }
 
@@ -339,7 +345,8 @@ public struct CodeMachine
     private void ExecuteExp()
     {
         var x = StackPop();
-        x = MathF.Exp(x);
+        if (FastMath) x = MathFast.Exp(x);
+        else x = MathF.Exp(x);
         StackPush(x);
     }
 
@@ -348,7 +355,8 @@ public struct CodeMachine
     {
         var x = StackPop();
         var y = StackPop();
-        StackPush(MathF.Pow(y, x));
+        if (FastMath) StackPush(MathFast.Pow(y, x));
+        else StackPush(MathF.Pow(y, x));
     }
 
 

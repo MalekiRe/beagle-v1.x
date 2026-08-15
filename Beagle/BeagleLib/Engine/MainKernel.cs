@@ -21,7 +21,8 @@ public static class MainKernel
         ArrayView<float> correctOutputs,
 
         ArrayView<int> rewards,
-        TFitFunc fitFunc)
+        TFitFunc fitFunc,
+        byte fastMath)
 
         where TFitFunc : struct, IFitFunc
     {
@@ -40,7 +41,9 @@ public static class MainKernel
         //execute commands
         var inputs = allInputs.SubView((uint)((groupStart + experimentIdx) * inputsCount), inputsCount);
         var commands = allCommands.SubView(myScriptStart, myScriptLength);
-        var output = new CodeMachine().RunCommands(inputs, commands);
+        var codeMachine = new CodeMachine();
+        codeMachine.FastMath = fastMath != 0;
+        var output = codeMachine.RunCommands(inputs, commands);
 
         //get correct output
         var correctOutput = correctOutputs[groupStart + experimentIdx];
