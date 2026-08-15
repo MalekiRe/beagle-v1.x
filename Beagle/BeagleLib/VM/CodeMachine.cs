@@ -9,6 +9,11 @@ public struct CodeMachine
 {
     public bool FastMath { get; set; }
 
+    //Patch N1: optional shared-memory-backed stack (kernel blocks <= 64 threads). Stride comes from the
+    //view slice (caller allocates stride 33 to avoid bank conflicts on uniform StackPointer).
+    public bool UseSharedStack { get; set; }
+    public ArrayView<float> SharedStackView { get; set; }
+
     #region Methods
     [NotInsideKernel]
     public float RunCommands(float[] inputsArr, Command[] commands)
@@ -41,6 +46,11 @@ public struct CodeMachine
     public void InitArrays()
     {
         Stack = new float[BConfig.StackSize];
+        InitClipboardArrays();
+    }
+
+    public void InitClipboardArrays()
+    {
         ClipboardValues = new float[BConfig.ClipboardSize];
         ClipboardIndices = new int[BConfig.ClipboardSize];
     }
@@ -242,7 +252,7 @@ public struct CodeMachine
     private void StackPush(float x)
     {
         Debug.Assert(StackPointer < BConfig.StackSize);
-        Stack[StackPointer] = x;
+        StackWrite(StackPointer, x);
         StackPointer++;
     }
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -250,13 +260,25 @@ public struct CodeMachine
     {
         Debug.Assert(StackPointer > 0);
         StackPointer--;
-        return Stack[StackPointer];
+        return StackRead(StackPointer);
     }
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private float StackPeek()
     {
         Debug.Assert(StackPointer > 0);
-        return Stack[StackPointer - 1];
+        return StackRead(StackPointer - 1);
+    }
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private float StackRead(int i)
+    {
+        if (UseSharedStack) return SharedStackView[i];
+        return Stack[i];
+    }
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void StackWrite(int i, float x)
+    {
+        if (UseSharedStack) { SharedStackView[i] = x; return; }
+        Stack[i] = x;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

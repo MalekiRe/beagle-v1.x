@@ -51,9 +51,23 @@ public static class MainKernel
         var commandsLocal = sharedCommands.SubView(0, myScriptLength);
 
         //one VM per thread, reused for all of this thread's experiments
+        //Patch N1: per-block shared stack for small blocks (stride 33 avoids bank conflicts on the
+        //uniform StackPointer since all lanes execute the same script). Larger blocks fall back to
+        //per-thread local arrays.
+        var blockSize = (int)Group.DimX;
+        var sharedStack = SharedMemory.Allocate<float>(64 * 33);
         var codeMachine = new CodeMachine();
         codeMachine.FastMath = fastMath != 0;
-        codeMachine.InitArrays();
+        if (blockSize <= 64)
+        {
+            codeMachine.UseSharedStack = true;
+            codeMachine.SharedStackView = sharedStack.SubView((int)Group.IdxX * 33, BConfig.StackSize);
+            codeMachine.InitClipboardArrays();
+        }
+        else
+        {
+            codeMachine.InitArrays();
+        }
 
         if (fitFunc.UseCorrelationFit)
         {

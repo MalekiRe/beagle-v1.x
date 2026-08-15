@@ -207,3 +207,19 @@ Measured (1M, 3 reps x 20 gens, BEAGLE_PIPELINE=2 vs default):
 10-min corr projection (linear): ~3.65B births vs 0.33B baseline (~11x).
 M3 note: accelAvg inflates because the generationAcceleratorWatch now also covers the host poll wait;
 the true gen time is genAvg. Poll adds ~10-20ms/gen? (measured accel 0.135->0.162 at corr).
+
+
+## Phase 9 (perf/specialized-vm)
+(non-raw attempts per the "maximize" discussion)
+1. Per-script specialized kernels (ILGPU KernelSpecialization): REJECTED before coding - evolved genomes are
+   effectively unique per organism (confirmed by inspection), so script batching/specialization has no win.
+2. SHARED-MEMORY VM STACK (N1): for small blocks (<=64), the interpreter stack lives in per-block shared
+   memory with stride 33 (uniform StackPointer across lanes => 32-way bank conflict with stride 32; 33
+   makes lanes hit distinct banks). Clipboard stays per-thread local. Larger blocks fall back to local.
+   All kernel-equivalence tests pass (including block 64 = shared path, larger = local path).
+Measured (3 reps x 20 gens, M3 single-launch default ON both sides):
+   corr: N0 5,829,318 bps / 0.216 s -> N1 6,065,306 bps (+4.1%) / 0.209 s
+   std : N0 4,590,300 bps / 0.203 s -> N1 4,791,501 bps (+4.4%) / 0.206 s
+   GPU cells/s neutral; win comes from removing per-thread local-memory stack traffic.
+
+Current state on this branch: corr ~11.4x births/s vs baseline; ~11x generations.
