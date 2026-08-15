@@ -116,3 +116,30 @@ Remaining structural cost at 1M colony: ~79% GPU kernel (CodeMachine local-memor
 | corr generation | 2.30 s | 0.79 s | 0.62 s | 0.63 s |
 | std births/s | 1,266,776 | 1,412,400 | 1,873,189 | 1,825,656 |
 | std generation | 0.795 s | 0.693 s | 0.53 s | 0.51 s |
+
+
+## Phase 5 (perf/optimize-harder v2) - K3 kernel decomposition: THE breakthrough
+Restructured the scoring kernel: one block = one organism, threads stride over experiments in steps of
+Group.DimX, and - crucially - a SINGLE CodeMachine instance per thread REUSED across its experiments
+(VM arrays allocated once via InitArrays, only pointers/masks reset per call). Earlier grid-stride
+attempts re-allocated the VM arrays per experiment, which is why they regressed. Also: block size is now
+fully decoupled from ExperimentsPerGeneration for BOTH fit modes, with small blocks (64) winning
+handily: 16 experiments/thread amortize the VM state and the reductions become tiny.
+
+Measured (1M colony, 4 reps x 20 gens, default group=64):
+
+| metric | baseline | PR main | pre-K3 (phase4) | K3 now |
+|---|---|---|---|---|
+| corr births/s | 556,255 | 1,533,618 | 1,964,035 | 4,866,999 |
+| corr generation | 2.30 s | 0.79 s | 0.63 s | 0.267 s |
+| corr GPU accel | 2.07 s | 0.66 s | 0.50 s | 0.134 s |
+| corr GPU cells/s | 0.61M | 1.86M | 2.42M | 9.52M |
+| std births/s | 1,266,776 | 1,412,400 | 1,825,656 | 3,807,827 |
+| std generation | 0.795 s | 0.693 s | 0.51 s | 0.249 s |
+| std GPU cells/s | 1.61M | 1.70M | 2.28M | 6.81M |
+
+vs pristine baseline: corr = 8.75x births/s, 8.6x faster generations; std = 3.0x births/s, 3.2x faster.
+vs the current PR: corr = 3.2x births/s; std = 2.7x.
+
+10-minute corr projection (linear steady-state): ~2.92 billion births vs 333.8M baseline (+2.59B);
+vs PR (0.92B) +2.0B.

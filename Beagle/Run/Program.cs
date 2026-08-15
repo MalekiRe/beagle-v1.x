@@ -56,6 +56,12 @@ public class Program
                     runFeynmanFormula = int.Parse(argParts[1]);
                     if (runFeynmanFormula < -1) throw new ArgumentException();
                 }
+                else if (arg.ToLower().StartsWith("benchgroup"))
+                {
+                    var argParts = arg.Split('=');
+                    if (argParts.Length != 2) throw new ArgumentException();
+                    Run.MLSetups.QuickBenchmark.Desired = (uint)int.Parse(argParts[1].Replace("_", ""));
+                }
                 else if (arg.ToLower().StartsWith("benchcolony"))
                 {
                     var argParts = arg.Split('=');

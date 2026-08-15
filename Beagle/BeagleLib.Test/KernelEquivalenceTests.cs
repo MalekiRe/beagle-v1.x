@@ -185,16 +185,20 @@ public class KernelEquivalenceTests
         using var dRewards = acc.Allocate1D<int>(organismCount);
         var stream = acc.DefaultStream;
 
-        dRewards.View.MemSetToZero(stream);
-        kernel(stream, new KernelConfig(new Index1D(organismCount), new Index1D((int)Experiments)), Experiments,
-               dScriptStarts.View, dCommands.View, 0u, dInputs.View, InputsCount, dCorrect.View, dRewards.View, new StdFitFunc(), (byte)0);
-        stream.Synchronize();
-        var gpuRewards = new int[organismCount];
-        dRewards.View.CopyToCPU(stream, gpuRewards);
-
-        for (var o = 0; o < organismCount; o++)
+        //Patch K3: the strided kernel must be bit-exact for every power-of-two block size
+        foreach (var groupSize in new[] { 512, 256, 128, 64 })
         {
-            Assert.That(gpuRewards[o], Is.EqualTo(cpuRewards[o]), $"organism {o} mismatch on exact inputs");
+            dRewards.View.MemSetToZero(stream);
+            kernel(stream, new KernelConfig(new Index1D(organismCount), new Index1D(groupSize)), Experiments,
+                   dScriptStarts.View, dCommands.View, 0u, dInputs.View, InputsCount, dCorrect.View, dRewards.View, new StdFitFunc(), (byte)0);
+            stream.Synchronize();
+            var gpuRewards = new int[organismCount];
+            dRewards.View.CopyToCPU(stream, gpuRewards);
+
+            for (var o = 0; o < organismCount; o++)
+            {
+                Assert.That(gpuRewards[o], Is.EqualTo(cpuRewards[o]), $"organism {o} mismatch on exact inputs, groupSize={groupSize}");
+            }
         }
     }
 
@@ -219,10 +223,13 @@ public class KernelEquivalenceTests
             correctOutputs[e] = v; // perfect linear fit
         }
 
-        var gpuRewards = RunKernel(organisms, inputs, correctOutputs, new CorrelationFitFunc());
-        for (var o = 0; o < organismCount; o++)
+        foreach (var groupSize in new[] { 512, 256, 128, 64 })
         {
-            Assert.That(gpuRewards[o], Is.EqualTo((int)(BConfig.MaxScore * Experiments)), $"organism {o}");
+            var gpuRewards = RunKernel(organisms, inputs, correctOutputs, new CorrelationFitFunc(), groupSize);
+            for (var o = 0; o < organismCount; o++)
+            {
+                Assert.That(gpuRewards[o], Is.EqualTo((int)(BConfig.MaxScore * Experiments)), $"organism {o} groupSize={groupSize}");
+            }
         }
     }
 
@@ -299,7 +306,7 @@ public class KernelEquivalenceTests
         }
     }
 
-    private static int[] RunKernel<TFitFunc>(Command[][] organisms, float[] inputs, float[] correctOutputs, TFitFunc fitFunc)
+    private static int[] RunKernel<TFitFunc>(Command[][] organisms, float[] inputs, float[] correctOutputs, TFitFunc fitFunc, int groupSize = 512)
         where TFitFunc : struct, IFitFunc
     {
         var organismCount = organisms.Length;
@@ -322,7 +329,7 @@ public class KernelEquivalenceTests
         using var dRewards = acc.Allocate1D<int>(organismCount);
         var stream = acc.DefaultStream;
         dRewards.View.MemSetToZero(stream);
-        kernel(stream, new KernelConfig(new Index1D(organismCount), new Index1D((int)Experiments)), Experiments,
+        kernel(stream, new KernelConfig(new Index1D(organismCount), new Index1D(groupSize)), Experiments,
                dScriptStarts.View, dCommands.View, 0u, dInputs.View, InputsCount, dCorrect.View, dRewards.View, fitFunc, (byte)0);
         stream.Synchronize();
         var gpuRewards = new int[organismCount];

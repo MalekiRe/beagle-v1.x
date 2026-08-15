@@ -20,6 +20,8 @@ public class QuickBenchmark : MLSetup
     }
 
     public static int BenchColony = 0;
+    public static uint Desired = 0;
+    public override uint DesiredGroupSize => Desired;
 
     // Fixed colony size: stable births/deaths per generation, no colony-reset schedule.
     public override int TargetColonySize(int generation) => BenchColony > 0 ? BenchColony : 1_000_000;

@@ -32,11 +32,41 @@ public struct CodeMachine
     public float RunCommands(ArrayView<float> inputs, ArrayView<Command> commands)
     {
         Stack = new float[BConfig.StackSize];
-        StackPointer = 0;
         ClipboardValues = new float[BConfig.ClipboardSize];
         ClipboardIndices = new int[BConfig.ClipboardSize];
+        return RunCommandsReuse(inputs, commands);
+    }
+
+    //Allocate the per-thread VM arrays once (kernel path; reused across experiments - Patch K3).
+    public void InitArrays()
+    {
+        Stack = new float[BConfig.StackSize];
+        ClipboardValues = new float[BConfig.ClipboardSize];
+        ClipboardIndices = new int[BConfig.ClipboardSize];
+    }
+
+    //Execution core that assumes the per-thread arrays already exist (allocated once); only the
+    //mutable state is reset. Used by kernels processing multiple experiments per thread (Patch K3).
+    [NotInsideKernel]
+    public float RunCommandsReuse(float[] inputsArr, Command[] commands)
+    {
+        StackPointer = 0;
         ClipboardMask = 0;
-        
+
+        for (var i = 0; i < commands.Length; i++)
+        {
+            if (commands[i].Operation == OpEnum.Load) ExecuteLoadFromArray(inputsArr, commands[i].Idx);
+            else Execute(commands[i]);
+        }
+        Debug.Assert(StackPointer == 1);
+        return StackPop();
+    }
+
+    public float RunCommandsReuse(ArrayView<float> inputs, ArrayView<Command> commands)
+    {
+        StackPointer = 0;
+        ClipboardMask = 0;
+
         Inputs = inputs;
 
         for (var i = 0; i < commands.Length; i++)
@@ -46,7 +76,8 @@ public struct CodeMachine
         Debug.Assert(StackPointer == 1);
         return StackPop();
     }
-    #endregion
+
+#endregion
 
     #region Private Methods
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

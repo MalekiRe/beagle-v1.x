@@ -127,7 +127,12 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
                     _accelerators[i].Accelerator = devices[i].CreateAccelerator(_context);
                 }
 
-                _accelerators[i].GroupSize = (uint)Math.Min(_accelerators[i].Accelerator.MaxNumThreadsPerGroup, MLSetup.Current.ExperimentsPerGeneration);
+                var desiredGroupSize = MLSetup.Current.DesiredGroupSize;
+                _accelerators[i].GroupSize = desiredGroupSize > 0
+                    ? (uint)Math.Min(desiredGroupSize, _accelerators[i].Accelerator.MaxNumThreadsPerGroup)
+                    //Patch K3: strided kernel runs best with small blocks (VM arrays amortized over many
+                    //experiments/thread); 64 = 2 warps is a robust default, overridable via DesiredGroupSize.
+                    : (uint)Math.Min(64, _accelerators[i].Accelerator.MaxNumThreadsPerGroup);
 
                 //for CPU we cap memory at 1 Gb
                 long memorySize;
@@ -965,8 +970,8 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
                 #endregion
 
                 #region Execute Kernel (single launch per batch; same-stream ordering preserves semantics)
-                var currentGroupSize = Math.Min(accelerator.GroupSize, MLSetup.Current.ExperimentsPerGeneration);
-                var launchDimension = new KernelConfig(new Index1D(batchScriptStarts.Length), new Index1D((int)currentGroupSize));
+                //Patch K3: block size is fully decoupled from ExperimentsPerGeneration (kernel strides internally)
+                var launchDimension = new KernelConfig(new Index1D(batchScriptStarts.Length), new Index1D((int)accelerator.GroupSize));
 
                 accelerator.Kernel(stream, launchDimension, MLSetup.Current.ExperimentsPerGeneration, devScriptStartsView, devAllCommandsView, 0, accelerator.AllInputs.View, (uint)_inputLabels.Length, accelerator.CorrectOutputs.View, devRewardsView, FitFunc, _useFastMath);
                 #endregion
