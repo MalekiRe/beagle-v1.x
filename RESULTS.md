@@ -98,3 +98,21 @@ Dumped the compiled PTX to find the real walls:
 Remaining structural cost at 1M colony: ~79% GPU kernel (CodeMachine local-memory stack + dispatch, inherent to the
 32-deep fixed stack), ~21% CPU. Headroom ideas not yet implemented: per-batch double-buffered pipelining (matters at
 5M+ colonies with multiple batches), stack-in-registers via unrolled dispatch, parallel top-K update (last ~4%).
+
+
+## Phase 4 (perf/optimize-harder) - pipelining + RNG
+- K1: double-buffered host staging + device buffers; all batches queued in-order, ONE stream.Synchronize
+  before readback (was per-batch sync). Wins hide CPU assembly behind GPU execution when >1 batch exists.
+  Measured: 1M colony -2% gen, 5M colony -2% gen (batch count is still 1 for these sizes; helps mostly
+  at very large colonies / long scripts).
+- K2: per-thread xoshiro256** replacing System.Random (405 NextSingle sites in the mutation path): neutral
+  on total time (CPU is memory-bound), kept as a strict cost-per-draw improvement.
+- Added BenchColony=N knob to the harness for multi-size testing.
+
+### Phase-4 final (4 reps x 20 gens, 1M colony)
+| metric | baseline | PR main | max-opt (prev) | optimize-harder (now) |
+|---|---|---|---|---|
+| corr births/s | 556,255 | 1,533,618 | 2,051,179 | 1,964,035 |
+| corr generation | 2.30 s | 0.79 s | 0.62 s | 0.63 s |
+| std births/s | 1,266,776 | 1,412,400 | 1,873,189 | 1,825,656 |
+| std generation | 0.795 s | 0.693 s | 0.53 s | 0.51 s |
