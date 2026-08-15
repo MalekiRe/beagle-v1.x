@@ -1,0 +1,8 @@
+.version 8.0
+.target sm_80
+.address_size 64
+.entry t(.param .u64 pr) {
+  .reg .f32 %f<2>;
+  asin.approx.f32 %f1, %f0, %f1;
+  ret;
+}

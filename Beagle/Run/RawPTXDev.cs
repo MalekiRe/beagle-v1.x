@@ -20,14 +20,18 @@ public static class RawPTXDev
 {
     private const int Exps = 512;
     private static readonly Command[][] Scripts = {
-        new[] { new Command(OpEnum.Load, 0), new Command(OpEnum.Const, 2.0f), new Command(OpEnum.Mul) },
-        new[] { new Command(OpEnum.Load, 0), new Command(OpEnum.Const, 2.0f), new Command(OpEnum.Mul) },
-        new[] { new Command(OpEnum.Load, 0), new Command(OpEnum.Const, 2.0f), new Command(OpEnum.Mul) },
+        new[] { new Command(OpEnum.Load, 0), new Command(OpEnum.Const, 2.0f), new Command(OpEnum.Mul), new Command(OpEnum.Const, 1.0f), new Command(OpEnum.Sub) },
+        new[] { new Command(OpEnum.Load, 0), new Command(OpEnum.Sin), new Command(OpEnum.Cos), new Command(OpEnum.Add), new Command(OpEnum.Dup), new Command(OpEnum.Mul) },
+        new[] { new Command(OpEnum.Load, 0), new Command(OpEnum.Copy, 0), new Command(OpEnum.Paste, 0), new Command(OpEnum.Add), new Command(OpEnum.Sqrt) },
+        new[] { new Command(OpEnum.Load, 0), new Command(OpEnum.Tanh), new Command(OpEnum.Const, 2.0f), new Command(OpEnum.Mul), new Command(OpEnum.Exp), new Command(OpEnum.Ln) },
+        new[] { new Command(OpEnum.Load, 0), new Command(OpEnum.Const, 2.0f), new Command(OpEnum.Add), new Command(OpEnum.Cbrt) },
+        new[] { new Command(OpEnum.Load, 0), new Command(OpEnum.Square), new Command(OpEnum.Const, 4.0f), new Command(OpEnum.Sub) },
     };
 
     public static int Run(string ptxPath, int benchRepeats = 0)
     {
         var ptx = File.ReadAllText(ptxPath);
+        for (var si = 0; si < Scripts.Length; si++) Console.WriteLine("SCRIPT " + si + ": " + string.Join(",", Scripts[si].Select(c => c.Operation.ToString())));
         var n = Scripts.Length;
         var inputs = new float[Exps];             // ic = 1
         var correct = new float[Exps];
@@ -42,7 +46,9 @@ public static class RawPTXDev
             var sum = 0;
             for (var e = 0; e < Exps; e++)
             {
-                var outv = new CodeMachine().RunCommands(new[] { inputs[e] }, Scripts[o]);
+                float outv;
+                try { outv = new CodeMachine().RunCommands(new[] { inputs[e] }, Scripts[o]); }
+                catch (System.Exception ex) { Console.WriteLine($"CPU script {o} exp {e}: x={inputs[e]} ex={ex}"); return 3; }
                 var v = outv.IsValidNumber(); var cv = correct[e].IsValidNumber();
                 sum += v && cv ? fit.FitFunction(outv, correct[e]) : fit.FitFunctionIfInvalid(v, cv);
             }
@@ -107,7 +113,9 @@ public static class RawPTXDev
         for (var o = 0; o < 1; o++)
             for (var e = 0; e < Exps; e++)
             {
-                var outv = new CodeMachine().RunCommands(new[] { inputs[e] }, Scripts[o]);
+                float outv;
+                try { outv = new CodeMachine().RunCommands(new[] { inputs[e] }, Scripts[o]); }
+                catch (System.Exception ex) { Console.WriteLine($"CPU script {o} exp {e}: x={inputs[e]} ex={ex}"); return 3; }
                 var v = outv.IsValidNumber(); var cv = correct[e].IsValidNumber();
                 cpuPartial[e % 64] += v && cv ? fit.FitFunction(outv, correct[e]) : fit.FitFunctionIfInvalid(v, cv);
             }

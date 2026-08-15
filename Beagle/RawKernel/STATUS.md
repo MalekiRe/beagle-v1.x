@@ -31,3 +31,20 @@ NEXT (one focused session, with a plain ptxas available):
 4) complete the remaining ops (Div,Del,Sign,Cbrt,Sub,Swap,Paste,Square,Cube,Ln,Cos,Tan,Arcsin,
    Arccos,Arctan,Tanh,Exp,Pow,Copy) + corr branch + halfDone -> full kernel
 5) validate on real dumps (std+corr) with tolerance; benchmark cells/s vs ILGPU kernel.
+
+
+## Session-2 progress (authorized tooling: nvidia-cuda-nvcc-cu12 wheel -> real ptxas)
+- Installed vendored ptxas; used it for fast offline compile loops. Resolved the ptxas quirks:
+  * no immediates for mul/shl/and/xor -> mul.lo.u32, add-doubling, .b32 logic ops
+  * shared-symbol address = `mov.u32 %r, sym;` (NOT cvta.to.shared on symbols; cvta first-instruction quirk)
+  * `[reg+reg]` shared/local addressing unsupported -> compute single-register addresses
+  * atan2/atan/asin/acos NOT hardware instructions -> polynomial approximations implemented
+- stage1.ptx (std fit, 7 ops) verified EXACT vs .NET reference (0 diff, random data) -- committed earlier.
+- stage2.ptx (FULL 26-op std interpreter: arith, sqrt/cbrt, trig+inverse-trig approx, ln/exp/pow, tanh,
+  copy/paste, clip board) COMPILES. Validation currently blocked on a CPU-side harness/reference crash
+  (IndexOutOfRange in CodeMachine while executing ADD with exactly 2 stack items in the C# reference for
+  [LOAD,<fn>,ADD] scripts; isolated repro probe in /tmp/cpuprobe3 - root cause NOT yet pinned; suspected
+  interaction in the shared-stack/searchable harness edit of this session, NOT the kernel).
+NEXT (next session, in order): 1) pin the CPU-reference crash; 2) fuzz stage2 vs C# reference across all
+ops + clipboard; 3) add correlation-fit path (fit==1) + M3 half-flag + dump validation (std & corr);
+4) benchmark stage2 cells/s vs ILGPU kernel on the 1Mx512 workload; 5) swap engine kernel (optional).
