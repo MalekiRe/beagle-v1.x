@@ -13,7 +13,9 @@ public struct CodeMachine
     {
         Stack = new float[BConfig.StackSize];
         StackPointer = 0;
-        Clipboard = new ClipboardItem[BConfig.ClipboardSize];
+        ClipboardValues = new float[BConfig.ClipboardSize];
+        ClipboardIndices = new int[BConfig.ClipboardSize];
+        ClipboardMask = 0;
 
         for (var i = 0; i < commands.Length; i++)
         {
@@ -29,7 +31,9 @@ public struct CodeMachine
     {
         Stack = new float[BConfig.StackSize];
         StackPointer = 0;
-        Clipboard = new ClipboardItem[BConfig.ClipboardSize];
+        ClipboardValues = new float[BConfig.ClipboardSize];
+        ClipboardIndices = new int[BConfig.ClipboardSize];
+        ClipboardMask = 0;
         
         Inputs = inputs;
 
@@ -225,13 +229,15 @@ public struct CodeMachine
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void PushToClipboard(int idx, float val)
     {
-        for (var i = 0; i < Clipboard.Length; i++)
+        //Patch H3: parallel value/index arrays + occupancy mask. Same first-unused-slot semantics
+        //as the old ClipboardItem array, at ~1/3 the per-thread state in kernels.
+        for (var i = 0; i < BConfig.ClipboardSize; i++)
         {
-            if (!Clipboard[i].InUse)
+            if ((ClipboardMask & (1u << i)) == 0)
             {
-                Clipboard[i].InUse = true;
-                Clipboard[i].Index = idx;
-                Clipboard[i].Value = val;
+                ClipboardMask |= 1u << i;
+                ClipboardIndices[i] = idx;
+                ClipboardValues[i] = val;
                 return;
             }
         }
@@ -240,12 +246,12 @@ public struct CodeMachine
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private float PopFromClipboard(int idx)
     {
-        for (var i = 0; i < Clipboard.Length; i++)
+        for (var i = 0; i < BConfig.ClipboardSize; i++)
         {
-            if (Clipboard[i].InUse && Clipboard[i].Index == idx)
+            if ((ClipboardMask & (1u << i)) != 0 && ClipboardIndices[i] == idx)
             {
-                Clipboard[i].InUse = false;
-                return Clipboard[i].Value;
+                ClipboardMask &= ~(1u << i);
+                return ClipboardValues[i];
             }
         }
         Debug.Assert(false, "Unable to find variable in clipboard");
@@ -461,6 +467,8 @@ public struct CodeMachine
     private float[] Stack { get; set; }
     private int StackPointer { get; set; }
 
-    private ClipboardItem[] Clipboard { get; set; }
+    private float[] ClipboardValues { get; set; }
+    private int[] ClipboardIndices { get; set; }
+    private uint ClipboardMask { get; set; }
     #endregion
 }

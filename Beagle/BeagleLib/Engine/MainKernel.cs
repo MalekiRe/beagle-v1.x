@@ -51,58 +51,61 @@ public static class MainKernel
 
         if (fitFunc.UseCorrelationFit)
         {
-            //Patch D: replace the shared-memory atomic + barrier dance with hierarchical group
-            //reductions. Per-thread partials -> warp/group reductions -> single score write per organism.
-            double sumOut = 0, sumCorrect = 0;
-            var countVV = 0;
+            //Patch H2: single-round reduction. Using the covariance identity
+            //  sum(dx*dy) = sum(x*y) - sum(x)*sum(y)/n,  sum(dx*dx) = sum(x*x) - sum(x)^2/n
+            //we only need n, sum(x), sum(y), sum(x*x), sum(x*y), sum(y*y) - all computed in one
+            //per-thread pass and reduced in ONE round (no mean broadcast, no second phase).
+            //Float accumulators: plenty of precision for fitness; all 7 reductions are independent.
+            float sumX = 0, sumY = 0, sumXX = 0, sumXY = 0, sumYY = 0;
+            var countVv = 0;
             if (isOutputValid && isCorrectOutputValid)
             {
-                countVV = 1;
-                sumOut = output;
-                sumCorrect = correctOutput;
+                countVv = 1;
+                sumX = output;
+                sumY = correctOutput;
+                sumXX = sumX * sumX;
+                sumXY = sumX * sumY;
+                sumYY = sumY * sumY;
             }
 
-            var countTotal = GroupExtensions.AllReduce<int, AddInt32>(countVV);
-            var sumOutTotal = GroupExtensions.AllReduce<double, AddDouble>(sumOut);
-            var sumCorrectTotal = GroupExtensions.AllReduce<double, AddDouble>(sumCorrect);
-
-            //means: identical in every thread of the group
-            var meanOut = countTotal != 0 ? sumOutTotal / countTotal : 0;
-            var meanCorrect = countTotal != 0 ? sumCorrectTotal / countTotal : 0;
-
-            double sxy = 0, sxx = 0, syy = 0;
             var mismatches = 0;
             var invMatches = 0;
-            if (isOutputValid && isCorrectOutputValid)
-            {
-                var outputDeltaVsMean = output - meanOut;
-                var correctOutputDeltaVsMean = correctOutput - meanCorrect;
-                sxy = outputDeltaVsMean * correctOutputDeltaVsMean;
-                sxx = outputDeltaVsMean * outputDeltaVsMean;
-                syy = correctOutputDeltaVsMean * correctOutputDeltaVsMean;
-            }
-            else
+            if (!(isOutputValid && isCorrectOutputValid))
             {
                 //XOR returns true if values are different
                 if (isOutputValid ^ isCorrectOutputValid) mismatches = 1;
                 else invMatches = 1;
             }
 
-            var sumXYTotal = GroupExtensions.AllReduce<double, AddDouble>(sxy);
-            var sumXXTotal = GroupExtensions.AllReduce<double, AddDouble>(sxx);
-            var sumYYTotal = GroupExtensions.AllReduce<double, AddDouble>(syy);
+            var countTotal = GroupExtensions.AllReduce<int, AddInt32>(countVv);
+            var sumXTotal = GroupExtensions.AllReduce<float, AddFloat>(sumX);
+            var sumYTotal = GroupExtensions.AllReduce<float, AddFloat>(sumY);
+            var sumXXTotal = GroupExtensions.AllReduce<float, AddFloat>(sumXX);
+            var sumXYTotal = GroupExtensions.AllReduce<float, AddFloat>(sumXY);
+            var sumYYTotal = GroupExtensions.AllReduce<float, AddFloat>(sumYY);
             var mismatchTotal = GroupExtensions.AllReduce<int, AddInt32>(mismatches);
             var invMatchTotal = GroupExtensions.AllReduce<int, AddInt32>(invMatches);
 
             if (Group.IsFirstThread)
             {
                 int score;
-                if (sumXYTotal.IsValidNumber() && sumXXTotal.IsValidNumber() && sumYYTotal.IsValidNumber())
+                if (sumXXTotal.IsValidNumber() && sumXYTotal.IsValidNumber() && sumYYTotal.IsValidNumber())
                 {
-                    var denominator = sumXXTotal * sumYYTotal;
+                    //covariance identity (all values already reduced across the group)
                     float rSquared = 0;
-                    if (denominator != 0) rSquared = (float)(sumXYTotal * sumXYTotal / denominator);
+                    if (countTotal != 0)
+                    {
+                        var invN = 1f / countTotal;
+                        var covXY = sumXYTotal - sumXTotal * sumYTotal * invN;
+                        var covXX = sumXXTotal - sumXTotal * sumXTotal * invN;
+                        var covYY = sumYYTotal - sumYTotal * sumYTotal * invN;
+                        var denominator = covXX * covYY;
+                        if (denominator != 0) rSquared = covXY * covXY / denominator;
+                    }
 
+                    //safety guard mirroring the two-pass version
+                    if (rSquared < 0) rSquared = 0;
+                    if (rSquared > 1) rSquared = 1;
                     Debug.Assert(rSquared is <= 1 and >= 0);
 
                     //r can range from 0 to 1

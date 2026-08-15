@@ -47,19 +47,15 @@ namespace BeagleLib.Agent
         }
         public static void Insert(this Span<Command> me, ref int length, int addr, Command command)
         {
-            for (var i = length; i > addr; i--)
-            {
-                me[i] = me[i - 1];
-            }
+            //Patch H6: bulk overlapping copy instead of element-by-element shifts
+            me.Slice(addr, length - addr).CopyTo(me.Slice(addr + 1, length - addr));
             me[addr] = command;
             length++;
         }
         public static void RemoveAt(this Span<Command> me, ref int length, int addr)
         {
-            for (var i = addr + 1; i < length; i++)
-            {
-                me[i - 1] = me[i];
-            }
+            //Patch H6: bulk overlapping copy instead of element-by-element shifts
+            me.Slice(addr + 1, length - addr - 1).CopyTo(me.Slice(addr, length - addr - 1));
             length--;
         }
         #endregion
@@ -79,8 +75,9 @@ namespace BeagleLib.Agent
                     me.RemoveAt(ref length, addr);
                     me.RemoveAt(ref length, addr);
 
-                    //start inspection over
-                    addr = -1;
+                    //Patch H5: only the pair immediately before the removal point can become newly
+                    //reducible; backtrack by two instead of rescanning the whole script from 0.
+                    addr = Math.Max(-1, addr - 2);
 
                     #if DEBUG
                     me.VerifyScriptValid(length, true);
@@ -96,8 +93,8 @@ namespace BeagleLib.Agent
                     me.RemoveAt(ref length, addr);
                     me.RemoveAt(ref length, addr);
 
-                    //start inspection over
-                    addr = -1;
+                    //Patch H5: localized backtrack (see above)
+                    addr = Math.Max(-1, addr - 2);
 
                     #if DEBUG
                     me.VerifyScriptValid(length, true);
