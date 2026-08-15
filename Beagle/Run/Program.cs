@@ -23,6 +23,7 @@ public class Program
         var useLibDevice = false;
         var benchFit = "std";
         var benchGens = 0;
+        var benchVerbose = false;
         foreach (var arg in args)
         {
             try
@@ -55,6 +56,10 @@ public class Program
                     if (argParts.Length != 2 && argParts[0] != "runfeynman") throw new ArgumentException();
                     runFeynmanFormula = int.Parse(argParts[1]);
                     if (runFeynmanFormula < -1) throw new ArgumentException();
+                }
+                else if (arg.ToLower().StartsWith("benchverbose"))
+                {
+                    benchVerbose = true;
                 }
                 else if (arg.ToLower().StartsWith("benchgroup"))
                 {
@@ -182,12 +187,12 @@ public class Program
             if (benchFit == "corr")
             {
                 using var benchEngine = new MLEngine<QuickBenchmark, CorrelationFitFunc>(useLibDevice: useLibDevice);
-                benchEngine.TrainBenchmark(benchGens);
+                benchEngine.TrainBenchmark(benchGens, benchVerbose);
             }
             else
             {
                 using var benchEngine = new MLEngine<QuickBenchmark, StdFitFunc>(useLibDevice: useLibDevice);
-                benchEngine.TrainBenchmark(benchGens);
+                benchEngine.TrainBenchmark(benchGens, benchVerbose);
             }
             return;
         }

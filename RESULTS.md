@@ -143,3 +143,12 @@ vs the current PR: corr = 3.2x births/s; std = 2.7x.
 
 10-minute corr projection (linear steady-state): ~2.92 billion births vs 333.8M baseline (+2.59B);
 vs PR (0.92B) +2.0B.
+
+
+## Phase 6 (perf/optimize-harder v3) - CPU-side wins
+- L1: bulk Span.CopyTo for child command copy (was element loop).
+- L2: parallel chunked top-K "update most accurate" + shortest-satisfactory with same comparator,
+  folded in worker order (deterministic equivalent); post-merge bookkeeping preserved.
+Measured (1M, 4x20, default block 64):
+  corr: gen 0.267 -> 0.2495 s, births/s 4.87M -> 5.28M
+  std:  gen 0.240 -> 0.218 s,  births/s 3.78M -> 4.08M

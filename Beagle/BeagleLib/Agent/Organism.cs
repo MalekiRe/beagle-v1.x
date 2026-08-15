@@ -37,10 +37,9 @@ public class Organism
     public static Organism CreateByCopyingCommandsFromPartOfSpan(Span<Command> other, int otherLength)
     {
         var organism = LoadOrganismFromDeadPoolOrCreate(otherLength);
-        for (var i = 0; i < otherLength; i++)
-        {
-            organism.Commands[i] = other[i];
-        }
+        //Patch L1: bulk overlapping-safe copy; the pooled organism's array has exactly otherLength slots
+        var cmds = new Span<Command>(organism.Commands, 0, otherLength);
+        other.Slice(0, otherLength).CopyTo(cmds);
         return organism;
     }
     

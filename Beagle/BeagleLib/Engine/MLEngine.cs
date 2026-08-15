@@ -308,11 +308,11 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
     }
 
     /// <summary>Quick benchmark: runs a fixed number of generations and reports births/deaths throughput.</summary>
-    public void TrainBenchmark(int generations)
+    public void TrainBenchmark(int generations, bool verbose = false)
     {
         try
         {
-            _showProfilingInfo = false;
+            _showProfilingInfo = verbose;
 
             _currentGeneration = 0;
             _generationAtLastColonyReset = 0;
@@ -485,23 +485,110 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
         using (new ConsoleTimer("update most accurate & shortest satisfactory organisms", _showProfilingInfo))
         {
             var oldMostAccurateEverOrganism = _mostAccurateEverOrganism;
-            for (var i = 0; i < _organismsCount; i++)
+            var previousResetHead = _mostAccurateOrganismsSinceLastColonyReset[0];
+
+            //Patch L2: parallel chunked top-K. Each worker builds the top-K of its contiguous chunk with the
+            //same comparator; chunk lists are folded in worker order (== ascending index order), so the result
+            //is deterministic and equivalent to the sequential insertion order.
+            var threadCount = Math.Max(1, Math.Min(Environment.ProcessorCount, _organismsCount / 1024 + 1));
+            if (_chunkTop10 == null || _chunkTop10.Length != threadCount) _chunkTop10 = new Organism?[threadCount][];
+            if (_chunkShortest == null || _chunkShortest.Length != threadCount) _chunkShortest = new Organism?[threadCount];
+            var chunkSize = Math.Max(1, _organismsCount / threadCount + 1);
+
+            Parallel.For(0, threadCount, t =>
             {
-                var organism = _organisms[i]!;
+                var list = _chunkTop10[t];
+                if (list == null || list.Length != BConfig.TopMostAccurateOrganismsToKeep) list = _chunkTop10[t] = new Organism?[BConfig.TopMostAccurateOrganismsToKeep];
+                else for (var k = 0; k < list.Length; k++) list[k] = null;
 
-                //update most accurate organisms
-                UpdateMostAccurateOrganismsWith(organism);
-
-                //update the shortest satisfactory organism
-                if (_shortestEverSatisfactoryOrganism.IsSatisfactoryAccuracyAndShorterOrSameLengthButMoreAccurateThanMe(organism, MLSetup.Current.SolutionFoundASRThreshold))   
+                Organism? chunkShortest = null;
+                var start = t * chunkSize;
+                var end = Math.Min(start + chunkSize, _organismsCount);
+                for (var i = start; i < end; i++)
                 {
-                    _shortestEverSatisfactoryOrganism = organism;
+                    var organism = _organisms[i]!;
+                    for (var k = list.Length - 1; k >= 0; k--)
+                    {
+                        if (list[k] == null) continue;
+                        if (!list[k].IsMoreAccurateOrSameAccuracyButShorterThanMe(organism))
+                        {
+                            if (k != list.Length - 1)
+                            {
+                                for (var m = list.Length - 1; m > k + 1; m--) list[m] = list[m - 1];
+                                list[k + 1] = organism;
+                            }
+                            goto nextOrganism;
+                        }
+                    }
+                    for (var m = list.Length - 1; m > 0; m--) list[m] = list[m - 1];
+                    list[0] = organism;
+                    nextOrganism:;
+
+                    if (chunkShortest.IsSatisfactoryAccuracyAndShorterOrSameLengthButMoreAccurateThanMe(organism, MLSetup.Current.SolutionFoundASRThreshold))
+                    {
+                        chunkShortest = organism;
+                    }
+                }
+                _chunkShortest[t] = chunkShortest;
+            });
+
+            //fold chunk top-K lists into the global list in chunk order
+            Array.Clear(_mostAccurateOrganismsSinceLastColonyReset, 0, _mostAccurateOrganismsSinceLastColonyReset.Length);
+            for (var t = 0; t < threadCount; t++)
+            {
+                var list = _chunkTop10[t];
+                for (var c = 0; c < list.Length; c++)
+                {
+                    var organism = list[c];
+                    if (organism == null) continue;
+                    for (var j = _mostAccurateOrganismsSinceLastColonyReset.Length - 1; j >= 0; j--)
+                    {
+                        if (_mostAccurateOrganismsSinceLastColonyReset[j] == null) continue;
+                        if (!_mostAccurateOrganismsSinceLastColonyReset[j].IsMoreAccurateOrSameAccuracyButShorterThanMe(organism))
+                        {
+                            if (j != _mostAccurateOrganismsSinceLastColonyReset.Length - 1)
+                            {
+                                for (var m = _mostAccurateOrganismsSinceLastColonyReset.Length - 1; m > j + 1; m--) _mostAccurateOrganismsSinceLastColonyReset[m] = _mostAccurateOrganismsSinceLastColonyReset[m - 1];
+                                _mostAccurateOrganismsSinceLastColonyReset[j + 1] = organism;
+                            }
+                            goto merged;
+                        }
+                    }
+                    for (var m = _mostAccurateOrganismsSinceLastColonyReset.Length - 1; m > 0; m--) _mostAccurateOrganismsSinceLastColonyReset[m] = _mostAccurateOrganismsSinceLastColonyReset[m - 1];
+                    _mostAccurateOrganismsSinceLastColonyReset[0] = organism;
+                    merged:;
                 }
             }
+
+            //shortest satisfactory: fold chunk winners in chunk order
+            _shortestEverSatisfactoryOrganism = null;
+            for (var t = 0; t < threadCount; t++)
+            {
+                var cs = _chunkShortest[t];
+                if (cs == null) continue;
+                if (_shortestEverSatisfactoryOrganism.IsSatisfactoryAccuracyAndShorterOrSameLengthButMoreAccurateThanMe(cs, MLSetup.Current.SolutionFoundASRThreshold))
+                {
+                    _shortestEverSatisfactoryOrganism = cs;
+                }
+            }
+
+            //post-step: with a new top organism, update colony-reset and ever-improvement bookkeeping
+            if (_mostAccurateOrganismsSinceLastColonyReset[0] != null &&
+                !ReferenceEquals(_mostAccurateOrganismsSinceLastColonyReset[0], previousResetHead))
+            {
+                _totalBirthAtLastMostAccurateOrganismSinceLastColonyResetUpdate = _totalBirths;
+                if (_mostAccurateEverOrganism.IsMoreAccurateOrSameAccuracyButShorterThanMe(_mostAccurateOrganismsSinceLastColonyReset[0]!))
+                {
+                    _mostAccurateEverOrganism = _mostAccurateOrganismsSinceLastColonyReset[0]!;
+                    _mostAccurateEverOrganismTotalTime = _totalTimeWatch.Elapsed;
+                    _totalBirthAtLastMostAccurateEverOrganism = _totalBirths;
+                }
+            }
+
             if (!ReferenceEquals(oldMostAccurateEverOrganism, _mostAccurateEverOrganism)) _mlEngineNotificationsHandler?.HandleMostAccurateEverOrganismUpdated(_mostAccurateEverOrganism!.CloneForExport(_inputsArray, _correctOutputs), (uint)_currentGeneration);
             if (_mlEngineNotificationsHandler?.Quit == true) return true;
 
-            //we add the most accurate ones again with probability of 5%. It means approximately every 20 generations
+            //re-inject the most accurate organisms with 5% probability (same as the sequential version)
             if (Rnd.RandomBoolWithChance(0.05))
             {
                 for (var i = 0; i < _mostAccurateOrganismsSinceLastColonyReset.Length; i++)
@@ -1378,6 +1465,8 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
 
     protected int[] _scores;
     protected int[] _childCounts;
+    protected Organism?[][] _chunkTop10 = null!;
+    protected Organism?[] _chunkShortest = null!;
     #endregion
 
     #region Total & Generation Counters
