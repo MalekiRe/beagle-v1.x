@@ -67,7 +67,8 @@ public class Program
                     var argParts = arg.Split('=');
                     if (argParts.Length != 2) throw new ArgumentException();
                     benchGens = int.Parse(argParts[1].Replace("_", ""));
-                    if (benchGens < 1) throw new ArgumentException();
+                    if (benchGens < -1) throw new ArgumentException();
+                    if (benchGens == 0) throw new ArgumentException();
                 }
                 else if (arg.ToLower().StartsWith("#"))
                 {
@@ -152,6 +153,15 @@ public class Program
         //using var mlBenchmarkEngine = new MLEngine<Benchmark, StdFitFunc>(useLibDevice: useLibDevice);
         //mlBenchmarkEngine.Train(stopAfterMin, noEscMenu, benchmarkRun: true);
         //return;
+        #endregion
+
+        #region Per-section profile (single generation with ConsoleTimer breakdowns)
+        if (benchGens < 0)
+        {
+            using var profEngine = new MLEngine<QuickBenchmark, CorrelationFitFunc>(useLibDevice: useLibDevice);
+            profEngine.Train(noEscMenu: true, benchmarkRun: true);
+            return;
+        }
         #endregion
 
         #region QuickBenchmark
