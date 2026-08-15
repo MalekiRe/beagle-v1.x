@@ -467,20 +467,7 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
         //Console.ResetColor();
         #endregion
 
-        #region set scores on _organisms array, apply taxes, inject _mostAccurateOrganismSinceLastColonyReset with probability
-        using (new ConsoleTimer("set scores on _organisms array, apply taxes, inject _mostAccurateOrganismSinceLastColonyReset with probability", _showProfilingInfo))
-        {
-            Parallel.For(0, _organismsCount, i =>
-            {
-                Debug.Assert(Math.Abs(_scores[i]) <= BConfig.MaxScore * MLSetup.Current.ExperimentsPerGeneration);
-                
-                _organisms[i]!.Score = _scores[i];
-                _organisms[i]!.TaxedScore = _scores[i] - MLSetup.Current.CalcScriptLengthTax(_organisms[i]!.Commands.Length);
-            });
-        }
-        #endregion
-
-        #region update most accurate & shortest satisfactory organisms
+                #region update most accurate & shortest satisfactory organisms
         var oldShortestEverSatisfactoryOrganism = _shortestEverSatisfactoryOrganism;
         using (new ConsoleTimer("update most accurate & shortest satisfactory organisms", _showProfilingInfo))
         {
@@ -506,7 +493,12 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
                 var end = Math.Min(start + chunkSize, _organismsCount);
                 for (var i = start; i < end; i++)
                 {
+                    //Patch L3 (fused): assign score/tax here instead of a separate population sweep
                     var organism = _organisms[i]!;
+                    Debug.Assert(Math.Abs(_scores[i]) <= BConfig.MaxScore * MLSetup.Current.ExperimentsPerGeneration);
+                    organism.Score = _scores[i];
+                    organism.TaxedScore = _scores[i] - MLSetup.Current.CalcScriptLengthTax(organism.Commands.Length);
+
                     for (var k = list.Length - 1; k >= 0; k--)
                     {
                         if (list[k] == null) continue;
