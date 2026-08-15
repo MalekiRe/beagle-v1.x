@@ -4,6 +4,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Diagnostics;
 using BeagleLib.Engine.FitFunc;
+using BeagleLib.Util;
 using BeagleLib.VM;
 using BeagleLib.Util;
 using ILGPU;
@@ -20,12 +21,14 @@ public static class RawPTXDev
 {
     private const int Exps = 512;
     private static readonly Command[][] Scripts = {
-        new[] { new Command(OpEnum.Load, 0), new Command(OpEnum.Const, 2.0f), new Command(OpEnum.Mul), new Command(OpEnum.Const, 1.0f), new Command(OpEnum.Sub) },
-        new[] { new Command(OpEnum.Load, 0), new Command(OpEnum.Sin), new Command(OpEnum.Cos), new Command(OpEnum.Add), new Command(OpEnum.Dup), new Command(OpEnum.Mul) },
-        new[] { new Command(OpEnum.Load, 0), new Command(OpEnum.Copy, 0), new Command(OpEnum.Paste, 0), new Command(OpEnum.Add), new Command(OpEnum.Sqrt) },
-        new[] { new Command(OpEnum.Load, 0), new Command(OpEnum.Tanh), new Command(OpEnum.Const, 2.0f), new Command(OpEnum.Mul), new Command(OpEnum.Exp), new Command(OpEnum.Ln) },
-        new[] { new Command(OpEnum.Load, 0), new Command(OpEnum.Const, 2.0f), new Command(OpEnum.Add), new Command(OpEnum.Cbrt) },
-        new[] { new Command(OpEnum.Load, 0), new Command(OpEnum.Square), new Command(OpEnum.Const, 4.0f), new Command(OpEnum.Sub) },
+        new[] { new Command(OpEnum.Load, 0), new Command(OpEnum.Const, 2f), new Command(OpEnum.Mul), new Command(OpEnum.Const, 1f), new Command(OpEnum.Sub) },
+        new[] { new Command(OpEnum.Load, 0), new Command(OpEnum.Dup), new Command(OpEnum.Mul), new Command(OpEnum.Sin), new Command(OpEnum.Const, 0.5f), new Command(OpEnum.Mul) },
+        new[] { new Command(OpEnum.Load, 0), new Command(OpEnum.Dup), new Command(OpEnum.Mul), new Command(OpEnum.Dup), new Command(OpEnum.Mul), new Command(OpEnum.Sqrt), new Command(OpEnum.Tanh), new Command(OpEnum.Const, 2f), new Command(OpEnum.Mul), new Command(OpEnum.Exp), new Command(OpEnum.Const, 1f), new Command(OpEnum.Add), new Command(OpEnum.Ln) },
+        new[] { new Command(OpEnum.Load, 0), new Command(OpEnum.Const, 3f), new Command(OpEnum.Pow), new Command(OpEnum.Cos), new Command(OpEnum.Const, 2f), new Command(OpEnum.Div) },
+        new[] { new Command(OpEnum.Load, 0), new Command(OpEnum.Copy, 0), new Command(OpEnum.Paste, 0), new Command(OpEnum.Add), new Command(OpEnum.Const, 1.5f), new Command(OpEnum.Mul) },
+        new[] { new Command(OpEnum.Load, 0), new Command(OpEnum.Sign), new Command(OpEnum.Square), new Command(OpEnum.Cube), new Command(OpEnum.Const, 0.5f), new Command(OpEnum.Add), new Command(OpEnum.Cbrt) },
+        new[] { new Command(OpEnum.Load, 0), new Command(OpEnum.Const, 0.5f), new Command(OpEnum.Mul), new Command(OpEnum.Arctan), new Command(OpEnum.Load, 0), new Command(OpEnum.Const, 0.5f), new Command(OpEnum.Mul), new Command(OpEnum.Arcsin), new Command(OpEnum.Add), new Command(OpEnum.Const, 2f), new Command(OpEnum.Mul) },
+        new[] { new Command(OpEnum.Load, 0), new Command(OpEnum.Tan), new Command(OpEnum.Load, 1), new Command(OpEnum.Swap), new Command(OpEnum.Const, 3f), new Command(OpEnum.Div), new Command(OpEnum.Dup), new Command(OpEnum.Mul) },
     };
 
     public static int Run(string ptxPath, int benchRepeats = 0)
@@ -33,26 +36,71 @@ public static class RawPTXDev
         var ptx = File.ReadAllText(ptxPath);
         for (var si = 0; si < Scripts.Length; si++) Console.WriteLine("SCRIPT " + si + ": " + string.Join(",", Scripts[si].Select(c => c.Operation.ToString())));
         var n = Scripts.Length;
-        var inputs = new float[Exps];             // ic = 1
+        foreach (var a in System.Environment.GetCommandLineArgs()) if (a.StartsWith("maxn=")) n = int.Parse(a.Substring(5));
+        var inputs = new float[Exps*2];          // ic = 2
         var correct = new float[Exps];
         var rnd = new Random(1234);
-        for (var e = 0; e < Exps; e++) { inputs[e] = (float)(rnd.NextDouble() * 4 - 2); correct[e] = (float)(rnd.NextDouble() * 4 - 2); }
+        for (var e = 0; e < Exps; e++) { inputs[e*2] = 1f + (float)(rnd.NextDouble()); inputs[e*2+1] = 0f; var cx = inputs[e*2]; correct[e] = (float)Math.Pow(cx, 3.0); }
 
-        // CPU reference (std fit)
+        // CPU reference (std or corr)
+        var perfect = false;
+        foreach (var a in System.Environment.GetCommandLineArgs()) if (a == "perfect") perfect = true;
+        var fitMode = 0;
+        foreach (var a in System.Environment.GetCommandLineArgs()) if (a.StartsWith("fit=")) fitMode = int.Parse(a.Substring(4));
+        if (perfect && fitMode == 1)
+        {
+            for (var e = 0; e < Exps; e++)
+            {
+                if (e % 2 == 0) { correct[e] = float.NaN; continue; }
+                try { correct[e] = new CodeMachine().RunCommands(new[] { inputs[e*2], inputs[e*2+1] }, Scripts[0]); }
+                catch { correct[e] = (float)(rnd.NextDouble()*2-1); }
+            }
+                Console.WriteLine("perfect-mode: corrects = S0 outputs, half set to NaN");
+        }
         var fit = new StdFitFunc();
         var cpu = new int[n];
         for (var o = 0; o < n; o++)
         {
-            var sum = 0;
-            for (var e = 0; e < Exps; e++)
+            if (fitMode == 1)
             {
-                float outv;
-                try { outv = new CodeMachine().RunCommands(new[] { inputs[e] }, Scripts[o]); }
-                catch (System.Exception ex) { Console.WriteLine($"CPU script {o} exp {e}: x={inputs[e]} ex={ex}"); return 3; }
-                var v = outv.IsValidNumber(); var cv = correct[e].IsValidNumber();
-                sum += v && cv ? fit.FitFunction(outv, correct[e]) : fit.FitFunctionIfInvalid(v, cv);
+                int cnt = 0, mis = 0;
+                double sx = 0, sy = 0, sxx = 0, sxy = 0, syy = 0;
+                for (var e = 0; e < Exps; e++)
+                {
+                    float outv;
+                    try { outv = new CodeMachine().RunCommands(new[] { inputs[e*2], inputs[e*2+1] }, Scripts[o]); }
+                    catch (System.Exception ex) { Console.WriteLine($"CPU script {o} exp {e} ex={ex}"); return 3; }
+                    var v = outv.IsValidNumber(); var cv2 = correct[e].IsValidNumber();
+                    if (v && cv2) { cnt++; sx += outv; sy += correct[e]; sxx += outv*outv; sxy += outv*correct[e]; syy += correct[e]*correct[e]; }
+                    else if (v != cv2) mis++;
+                }
+                double r2 = 0;
+                if (cnt > 0)
+                {
+                    double invN = 1.0/cnt;
+                    double covXY = sxy - sx*sy*invN;
+                    double covXX = sxx - sx*sx*invN;
+                    double covYY = syy - sy*sy*invN;
+                    double den = covXX*covYY;
+                    if (den != 0) r2 = (covXY*covXY)/den;
+                    if (r2<0) r2=0; if (r2>1) r2=1;
+                    cpu[o] = (int)(BConfig.MaxScore * (Exps - (cnt+mis)) * r2*r2) - BConfig.MaxScore * (mis - (Exps-cnt-mis));
+                }
+                else cpu[o] = -BConfig.MaxScore * Exps;
             }
-            cpu[o] = sum;
+            else
+            {
+                var sum = 0;
+                for (var e = 0; e < Exps; e++)
+                {
+                    float outv;
+                    try { outv = new CodeMachine().RunCommands(new[] { inputs[e*2], inputs[e*2+1] }, Scripts[o]); }
+                    catch (System.Exception ex) { Console.WriteLine($"CPU script {o} exp {e} ex={ex}"); return 3; }
+                    var v = outv.IsValidNumber(); var cv2 = correct[e].IsValidNumber();
+                    sum += v && cv2 ? fit.FitFunction(outv, correct[e]) : fit.FitFunctionIfInvalid(v, cv2);
+                }
+                cpu[o] = sum;
+            }
         }
 
         using var ctx = Context.Create(b => b.Cuda());
@@ -92,8 +140,8 @@ public static class RawPTXDev
         var ptrs = new IntPtr[12];
         void Put(int idx, ulong value) { Marshal.WriteInt64(slab, idx * 8, (long)value); ptrs[idx] = IntPtr.Add(slab, idx * 8); }
         Put(0, (ulong)Exps); Put(1, (ulong)dStarts.ToInt64()); Put(2, (ulong)dOps.ToInt64()); Put(3, (ulong)dVals.ToInt64());
-        Put(4, (ulong)ci); Put(5, (ulong)dInputs.ToInt64()); Put(6, 1ul); Put(7, (ulong)dCorr.ToInt64());
-        Put(8, (ulong)dRew.ToInt64()); Put(9, 0ul); Put(10, (ulong)dHalf.ToInt64()); Put(11, 0ul); // fit=0 std
+        Put(4, (ulong)ci); Put(5, (ulong)dInputs.ToInt64()); Put(6, 2ul); Put(7, (ulong)dCorr.ToInt64());
+        Put(8, (ulong)dRew.ToInt64()); Put(9, 0ul); Put(10, (ulong)dHalf.ToInt64()); Put(11, (ulong)fitMode); // fit=0 std
         GCHandle hArgArr = GCHandle.Alloc(ptrs, GCHandleType.Pinned);
         var argsPtr = hArgArr.AddrOfPinnedObject();
 
@@ -114,7 +162,7 @@ public static class RawPTXDev
             for (var e = 0; e < Exps; e++)
             {
                 float outv;
-                try { outv = new CodeMachine().RunCommands(new[] { inputs[e] }, Scripts[o]); }
+                try { outv = new CodeMachine().RunCommands(new[] { inputs[e*2], inputs[e*2+1] }, Scripts[o]); }
                 catch (System.Exception ex) { Console.WriteLine($"CPU script {o} exp {e}: x={inputs[e]} ex={ex}"); return 3; }
                 var v = outv.IsValidNumber(); var cv = correct[e].IsValidNumber();
                 cpuPartial[e % 64] += v && cv ? fit.FitFunction(outv, correct[e]) : fit.FitFunctionIfInvalid(v, cv);

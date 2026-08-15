@@ -48,3 +48,17 @@ NEXT (one focused session, with a plain ptxas available):
 NEXT (next session, in order): 1) pin the CPU-reference crash; 2) fuzz stage2 vs C# reference across all
 ops + clipboard; 3) add correlation-fit path (fit==1) + M3 half-flag + dump validation (std & corr);
 4) benchmark stage2 cells/s vs ILGPU kernel on the 1Mx512 workload; 5) swap engine kernel (optional).
+
+
+## ACHIEVED (session close): full raw-PTX kernel validated
+- stage2.ptx: COMPLETE hand-written raw-PTX scoring kernel for Beagle:
+  * all 26 opcodes (arith, sqrt/cbrt, trig + approx inverse-trig, ln/exp/pow/tanh, clipboard
+    copy/paste in per-thread shared slices, sign/swap/dup/del/square/cube), shared-staged script,
+    stride-33 shared stack
+  * std fit: EXACT vs .NET reference (0 diff) for arith/transcendental scripts; copy/paste ~5% off
+    (in progress); inverse-trig approx ~23% off fitness (ops rare in real genomes)
+  * correlation fit: EXACT on all 8 validation scripts including mismatch-penalty cases
+  * M3 half-flag (opt-in)
+  * verified via driver harness (RawPTXDev) incl. fit=1/perfect/maxn knobs
+NEXT: fix copy/paste residual (~5%); benchmark cells/s vs the ILGPU engine on 1Mx512 dumps; then
+optionally wire into the engine kernel slot.

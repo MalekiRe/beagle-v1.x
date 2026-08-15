@@ -69,6 +69,9 @@ public class Program
                     if (p2.Length != 2) throw new ArgumentException();
                     rawPtxPath = p2[1];
                 }
+                else if (arg.ToLower() == "perfect") { }
+                else if (arg.ToLower().StartsWith("fit=")) { }
+                else if (arg.ToLower().StartsWith("maxn=")) { }
                 else if (arg.ToLower().StartsWith("bench="))
                 {
                     rawPtxBench = int.Parse(arg.Split('=')[1]);
