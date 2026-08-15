@@ -168,3 +168,21 @@ FINAL state of perf/optimize-harder (1M colony, 4 reps x 20 gens, block=64):
   std  gen      = 0.22 s      (baseline 0.80 s => 3.6x)
   10-min corr projection: ~3.17B births vs 0.33B baseline.
   GPU cells/s now ~9.5-11.8M; CPU/GPU roughly 50/50.
+
+
+## Phase 7 (perf/software-pipeline) - pipeline experiment (heavy hitter attempt #2)
+Goal: hide the CPU death/birth phase (~50% of gen time) under GPU scoring via split-generation overlap.
+- v1: Task.Run per half (2 chunks): corr gen 0.232 vs 0.251 serial (-8%); 4 chunks: regression (per-chunk
+  launch overhead); GPU accel inflated 0.111 -> 0.132-0.134 (extra launch+sync round trip per half).
+- v2 (this commit): dedicated PERSISTENT worker thread (event handoff, zero per-gen scheduling, black-loop)
+  for the births half so the main thread submits the second GPU half immediately - removes Task.Run/threadpool
+  contention: accel back to serial levels, but the overlap benefit remains marginal (~0-8%) because the extra
+  GPU round-trip (2 launches/2 syncs/2 input copies vs 1) costs about as much as the CPU time hidden on this
+  machine.
+Verdict: kept as BEAGLE_PIPELINE=1 opt-in experiment, default OFF. Not a reliable win on RTX 3080 + 24 core.
+
+Final stable numbers on this branch (default path, 4 reps x 20 gens):
+  corr births/s = 5,348,829 (baseline 556,255 => 9.6x; PR main 1,533,618 => 3.5x)
+  corr gen      = 0.241 s   (baseline 2.30 s => 9.5x)
+  std  births/s = 4,304,708 (baseline 1,266,776 => 3.4x)
+  std  gen      = 0.225 s   (baseline 0.795 s => 3.5x)
