@@ -152,3 +152,19 @@ vs PR (0.92B) +2.0B.
 Measured (1M, 4x20, default block 64):
   corr: gen 0.267 -> 0.2495 s, births/s 4.87M -> 5.28M
   std:  gen 0.240 -> 0.218 s,  births/s 3.78M -> 4.08M
+
+
+## Phase 6b - L3/L4 notes
+- L3: fused the score/tax assignment into the parallel top-K sweep (one fewer full population pass) - neutral-ish, kept.
+- L4 (attempted): running stack depth in MutateOnce to eliminate per-mutation GetStackAt O(n) rescans. DEBUG validation
+  caught that the depth invariant breaks for REPLACE-mode mutations (depth at the next command advances by the
+  replacing command's effect, not the old one). Reverted - GetStackAt restored. This is the remaining safe, quantified
+  CPU win (~2-4% total) if someone wants to redo it carefully with per-branch depth bookkeeping.
+
+FINAL state of perf/optimize-harder (1M colony, 4 reps x 20 gens, block=64):
+  corr births/s = 5,282,350  (baseline 556,255 => 9.5x; PR main 1,533,618 => 3.4x)
+  corr gen      = 0.25 s     (baseline 2.30 s => 9.2x)
+  std  births/s = 4,081,546  (baseline 1,266,776 => 3.2x)
+  std  gen      = 0.22 s      (baseline 0.80 s => 3.6x)
+  10-min corr projection: ~3.17B births vs 0.33B baseline.
+  GPU cells/s now ~9.5-11.8M; CPU/GPU roughly 50/50.
