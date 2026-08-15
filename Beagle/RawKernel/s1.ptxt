@@ -1,0 +1,127 @@
+// beagle_raw.ptx - hand-written raw-PTX scoring kernel for Beagle.
+// One block = one organism (64 threads). Threads stride over experiments by 64.
+// Script staged in shared (ops u32@0, vals f32@1280); per-thread shared stack @2560
+// (stride 33 floats = 132 bytes/thread); combination stages at 11008 (redF) / 11040 (redI).
+// fit: 0 = StdFitFunc, 1 = CorrelationFitFunc. Half-done M3 signal optional.
+.version 8.0
+.target sm_80
+.address_size 64
+.extern .shared .align 4 .b8 smem[];
+.entry beagle_raw(
+    .param .u32 pn,     // numberOfExperiments
+    .param .u64 ps,     // scriptStarts (int*)
+    .param .u64 po,     // ops (u32 per command)
+    .param .u64 pv,     // vals (f32 per command)
+    .param .u32 pC,     // total commands across batch
+    .param .u64 pi,     // allInputs (ic*nexp floats)
+    .param .u32 pic,    // inputsCount
+    .param .u64 pc,     // correctOutputs (nexp floats)
+    .param .u64 pr,     // rewards (int* per organism)
+    .param .u32 phs,    // halfSplit (0 = disabled)
+    .param .u64 phd,    // halfDone counter (int*)
+    .param .u32 pf)     // fit mode
+{
+    .reg .b32  %r<160>;
+    .reg .f32 %f<96>;
+    .reg .b64 %rd<40>;
+    .reg .pred %p<32>;
+    .local .align 4 .b8 clipV[132];
+    .local .align 4 .b8 clipI[132];
+
+    mov.u32 %r0, %ctaid.x;      // block = organism id
+    mov.u32 %r1, %tid.x;        // thread id
+    ld.param.u32 %r2, [pnExp];
+    ld.param.u32 %r3, [pC];
+    ld.param.u32 %r4, [pic];
+    ld.param.u32 %r5, [phs];
+    ld.param.u32 %r6, [pf];
+    ld.param.u64 %rd0, [ps];  cvta.to.global.u64 %rd0, %rd0;
+    ld.param.u64 %rd1, [po];  cvta.to.global.u64 %rd1, %rd1;
+    ld.param.u64 %rd2, [pv];  cvta.to.global.u64 %rd2, %rd2;
+    ld.param.u64 %rd3, [pi];  cvta.to.global.u64 %rd3, %rd3;
+    ld.param.u64 %rd4, [pc];  cvta.to.global.u64 %rd4, %rd4;
+    ld.param.u64 %rd5, [pr];  cvta.to.global.u64 %rd5, %rd5;
+    ld.param.u64 %rd6, [phd]; cvta.to.global.u64 %rd6, %rd6;
+
+    // script boundaries
+    mul.wide.u32 %rd7, %r0, 4;
+    add.s64 %rd7, %rd0, %rd7;
+    ld.global.u32 %r7, [%rd7];
+    add.u32 %r8, %r0, 1;
+    mov.u32 %r9, %nctaid.x;
+    setp.ge.u32 %p0, %r8, %r9;
+    mul.wide.u32 %rd8, %r8, 4;
+    add.s64 %rd8, %rd0, %rd8;
+    ld.global.u32 %r10, [%rd8];
+    @%p0 mov.u32 %r10, %r3;
+    sub.u32 %r11, %r10, %r7;    // r11 = script length
+
+    // shared base
+    cvta.to.shared.u32 %r12, smem;
+    // stage script ops at %r12+0 (u32) and vals at %r12+1280 (f32)
+    mov.u32 %r13, %r1
+    mov.u32 %r13, %r13;          // i = tid
+stage_loop:
+    setp.ge.u32 %p1, %r13, %r11;
+    @%p1 bra.uni stage_done;
+    add.u32 %r14, %r7, %r13;          // command index
+    mul.wide.u64 %rd9, %r14, 4;       // *4 bytes
+    add.s64 %rd10, %rd1, %rd9;
+    add.s64 %rd11, %rd2, %rd9;
+    ld.global.u32 %r15, [%rd10];
+    ld.global.f32 %f0, [%rd11];
+    shl.u32 %r16, %r13, 2;
+    add.u32 %r17, %r12, %r16;         // ops slot
+    st.shared.u32 [%r17], %r15;
+    add.u32 %r18, %r12, 1280;
+    add.u32 %r18, %r18, %r16;         // vals slot
+    st.shared.f32 [%r18], %f0;
+    add.u32 %r13, %r13, 64;
+    bra.uni st_loop;
+stage_done:
+    bar.sync 0;
+
+    // per-thread shared stack base: %r12+2560 + tid*132
+    add.u32 %r19, %r12, 2560;
+    mul.u32 %r20, %r1, 132;
+    add.u32 %r19, %r19, %r20;         // r19 = stack base (shared byte address)
+
+    // local clipboard pointers
+    cvta.to.local.u32 %r21, clv;
+    cvta.to.local.u32 %r22, clipI;
+
+    // accumulators
+    mov.u32 %r30, 0;                  // cnt
+    mov.u32 %r31, 0;                  // mis
+    mov.u32 %r32, 0;                  // std score acc
+    mov.f32 %f20, 0f00000000;         // sx
+    mov.f32 %f21, 0f00000000;         // sy
+    mov.f32 %f22, 0f00000000;         // sxx
+    mov.f32 %f23, 0f00000000;         // sxy
+    mov.f32 %f24, 0f00000000;         // syy
+    mov.f32 %f25, 0f00000000;         // spare
+
+    // experiment loop
+    mov.u32 %r40, %r1;                // ew = tid
+exp_loop:
+    setp.ge.u32 %p2, %r40, %r2;
+    @%p2 bra.uni exp_done;
+    mov.u32 %r41, 0;                  // sp
+    mov.u32 %r42, 0;                  // clipboard mask
+    // input base: rd12 = inputs + (ew*ic)*4
+    mul.u32 %r44, %r40, %r4;
+    mul.wide.u64 %rd12, %r44;
+    mul.wide.u32 %rd13, %r40, 4;
+    add.s64 %rd12, %rd3, %rd12;
+    add.s64 %rd13, %rd4, %rd13;
+    ld.global.f32 %f1, [%rd13];       // correct output
+    mov.u32 %r45, 0;                  // cmd i
+cmd_loop:
+    setp.ge.u32 %p3, %r45, %r11;
+    @%p3 bra.uni cmd_done;
+    shl.u32 %r46, %r45, 2;
+    add.u32 %r47, %r12, %r46;
+    ld.shared.u32 %r48, [%r47];       // op
+    add.u32 %r49, %r12, 1284;
+    add.u32 %r49, %r49, %r46;
+    ld.shared.f32 %f2, [%r49];        // val

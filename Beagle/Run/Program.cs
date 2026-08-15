@@ -24,6 +24,8 @@ public class Program
         var benchFit = "std";
         var benchGens = 0;
         var benchVerbose = false;
+        var rawPtxPath = "";
+        var rawPtxBench = 0;
         foreach (var arg in args)
         {
             try
@@ -60,6 +62,16 @@ public class Program
                 else if (arg.ToLower().StartsWith("benchverbose"))
                 {
                     benchVerbose = true;
+                }
+                else if (arg.ToLower().StartsWith("rawptxdev"))
+                {
+                    var p2 = arg.Split('=');
+                    if (p2.Length != 2) throw new ArgumentException();
+                    rawPtxPath = p2[1];
+                }
+                else if (arg.ToLower().StartsWith("bench="))
+                {
+                    rawPtxBench = int.Parse(arg.Split('=')[1]);
                 }
                 else if (arg.ToLower().StartsWith("benchgroup"))
                 {
@@ -181,6 +193,7 @@ public class Program
         }
         #endregion
 
+
         #region QuickBenchmark
         if (benchGens > 0)
         {
@@ -194,6 +207,14 @@ public class Program
                 using var benchEngine = new MLEngine<QuickBenchmark, StdFitFunc>(useLibDevice: useLibDevice);
                 benchEngine.TrainBenchmark(benchGens, benchVerbose);
             }
+            return;
+        }
+        #endregion
+
+        #region RawPTXDev
+        if (rawPtxPath.Length > 0)
+        {
+            RawPTXDev.Run(rawPtxPath, rawPtxBench);
             return;
         }
         #endregion

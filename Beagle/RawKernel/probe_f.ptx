@@ -1,0 +1,10 @@
+.version 8.0
+.target sm_80
+.address_size 64
+.extern .shared .align 4 .b8 smem[];
+.entry t(.param .u64 pr) {
+  .reg .b32 %r<4>; .reg .b64 %rd<4>;
+  mov.u32 %r2, 0;
+  st.shared.u32 [smem+%r2], %r2;
+  ret;
+}
