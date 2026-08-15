@@ -1,0 +1,275 @@
+
+.version 8.0
+.target sm_80
+.address_size 64
+.shared .align 4 .b8 smem[12288];
+.entry beagle_raw(
+    .param .u32 pn, .param .u64 ps, .param .u64 po, .param .u64 pv,
+    .param .u32 pC, .param .u64 pi, .param .u32 pic, .param .u64 pc,
+    .param .u64 pr, .param .u32 phs, .param .u64 phd, .param .u32 pf)
+{
+    .reg .b32 %r<64>;
+    .reg .f32 %f<16>;
+    .reg .b64 %rd<18>;
+    .reg .pred %p<14>;
+    mov.u32 %r12, smem;
+    mov.u32 %r0, %ctaid.x;
+    mov.u32 %r1, %tid.x;
+    ld.param.u32 %r2,  [pn];
+    ld.param.u32 %r3,  [pC];
+    ld.param.u32 %r4,  [pic];
+    ld.param.u32 %r5,  [phs];
+    mov.u32 %r60, 4;
+    mov.u32 %r57, 31;
+    mov.u32 %r58, 255;
+    ld.param.u32 %r6,  [pf];
+    ld.param.u64 %rd0, [ps];  cvta.to.global.u64 %rd0, %rd0;
+    ld.param.u64 %rd1, [po];  cvta.to.global.u64 %rd1, %rd1;
+    ld.param.u64 %rd2, [pv];  cvta.to.global.u64 %rd2, %rd2;
+    ld.param.u64 %rd3, [pi];  cvta.to.global.u64 %rd3, %rd3;
+    ld.param.u64 %rd4, [pc];  cvta.to.global.u64 %rd4, %rd4;
+    ld.param.u64 %rd5, [pr];  cvta.to.global.u64 %rd5, %rd5;
+    ld.param.u64 %rd6, [phd]; cvta.to.global.u64 %rd6, %rd6;
+    // script bounds: start=starts[bid]; end=starts[bid+1] (or pC if last)
+    mul.wide.u32 %rd7, %r0, %r60;
+    add.s64 %rd7, %rd0, %rd7;
+    ld.global.u32 %r7, [%rd7];
+    add.u32 %r8, %r0, 1;
+    mov.u32 %r9, %nctaid.x;
+    setp.ge.u32 %p0, %r8, %r9;
+    mul.wide.u32 %rd8, %r8, %r60;
+    add.s64 %rd8, %rd0, %rd8;
+    ld.global.u32 %r10, [%rd8];
+    @%p0 mov.u32 %r10, %r3;
+    sub.u32 %r11, %r10, %r7;      // script length
+    // stage ops/vals to shared
+    mov.u32 %r13, %r1;
+stg:
+    setp.ge.u32 %p1, %r13, %r11;
+    @%p1 bra.uni stgd;
+    add.u32 %r14, %r7, %r13;
+    mul.wide.u32 %rd9, %r14, %r60;
+    add.s64 %rd10, %rd1, %rd9;
+    add.s64 %rd11, %rd2, %rd9;
+    ld.global.u32 %r15, [%rd10];
+    ld.global.f32 %f0,  [%rd11];
+    add.u32 %r16, %r13, %r13;
+    add.u32 %r16, %r16, %r16;
+    add.u32 %r17, %r12, %r16;
+    st.shared.u32 [%r17], %r15;
+    add.u32 %r18, %r12, 1280;
+    add.u32 %r18, %r18, %r16;
+    st.shared.f32 [%r18], %f0;
+    add.u32 %r13, %r13, 64;
+    bra stg;
+stgd:
+    // stack base
+stackbase:
+    bar.sync 0;
+    add.u32 %r19, %r12, 2560;
+    mov.u32 %r20, 132;
+mul.lo.u32 %r20, %r1, %r20;
+    add.u32 %r19, %r19, %r20;
+    mov.u32 %r30, 0;      // score accumulator
+    mov.u32 %r31, %r1;     // experiment index = tid
+exp:
+    setp.ge.u32 %p2, %r31, %r2;
+    @%p2 bra expd;
+    mov.u32 %r32, 0;      // sp
+    mul.lo.u32 %r33, %r31, %r4;
+    mul.wide.u32 %rd12, %r33, %r60;
+    add.s64 %rd12, %rd3, %rd12;        // inputs ptr for this experiment
+    mul.wide.u32 %rd13, %r31, %r60;
+    add.s64 %rd13, %rd4, %rd13;
+    ld.global.f32 %f1, [%rd13];        // correct output
+    mov.u32 %r34, 0;      // cmd index
+cmd:
+    setp.ge.u32 %p3, %r34, %r11;
+    @%p3 bra cmdd;
+    add.u32 %r35, %r34, %r34;
+    add.u32 %r35, %r35, %r35;
+    add.u32 %r36, %r12, %r35;
+    ld.shared.u32 %r37, [%r36];
+    add.u32 %r38, %r12, 1280;
+    add.u32 %r38, %r38, %r35;
+    ld.shared.f32 %f2, [%r38];
+    setp.eq.u32 %p4, %r37, 6;   @%p4 bra op_ld;
+    setp.eq.u32 %p4, %r37, 2;   @%p4 bra op_cn;
+    setp.eq.u32 %p4, %r37, 1;   @%p4 bra op_ad;
+    setp.eq.u32 %p4, %r37, 7;   @%p4 bra op_mu;
+    setp.eq.u32 %p4, %r37, 4;   @%p4 bra op_du;
+    setp.eq.u32 %p4, %r37, 9;   @%p4 bra op_sq;
+    setp.eq.u32 %p4, %r37, 17;  @%p4 bra op_si;
+    bra cdc;
+op_cn:
+    add.u32 %r39, %r32, %r32;
+    add.u32 %r39, %r39, %r39;
+    add.u32 %r39, %r19, %r39;
+    st.shared.f32 [%r39], %f2;
+    add.u32 %r32, %r32, 1;
+    bra cdc;
+op_ld:
+    cvt.rzi.s32.f32 %r40, %f2;
+    mul.wide.u32 %rd14, %r40, %r60;
+    add.s64 %rd14, %rd12, %rd14;
+    ld.global.f32 %f3, [%rd14];
+    add.u32 %r41, %r32, %r32;
+    add.u32 %r41, %r41, %r41;
+    add.u32 %r41, %r19, %r41;
+    st.shared.f32 [%r41], %f3;
+    add.u32 %r32, %r32, 1;
+    bra cdc;
+op_ad:
+    sub.u32 %r42, %r32, 1;
+    sub.u32 %r43, %r32, 2;
+    add.u32 %r42, %r42, %r42;
+    add.u32 %r42, %r42, %r42;
+    add.u32 %r43, %r43, %r43;
+    add.u32 %r43, %r43, %r43;
+    add.u32 %r42, %r19, %r42;
+    add.u32 %r43, %r19, %r43;
+    ld.shared.f32 %f4, [%r42];
+    ld.shared.f32 %f5, [%r43];
+    add.f32 %f6, %f4, %f5;
+    st.shared.f32 [%r43], %f6;
+    sub.u32 %r32, %r32, 1;
+    bra cdc;
+op_mu:
+    sub.u32 %r42, %r32, 1;
+    sub.u32 %r43, %r32, 2;
+    add.u32 %r42, %r42, %r42;
+    add.u32 %r42, %r42, %r42;
+    add.u32 %r43, %r43, %r43;
+    add.u32 %r43, %r43, %r43;
+    add.u32 %r42, %r19, %r42;
+    add.u32 %r43, %r19, %r43;
+    ld.shared.f32 %f4, [%r42];
+    ld.shared.f32 %f5, [%r43];
+    mul.f32 %f6, %f4, %f5;
+    st.shared.f32 [%r43], %f6;
+    sub.u32 %r32, %r32, 1;
+    bra cdc;
+op_du:
+    sub.u32 %r42, %r32, 1;
+    add.u32 %r42, %r42, %r42;
+    add.u32 %r42, %r42, %r42;
+    add.u32 %r42, %r19, %r42;
+    ld.shared.f32 %f4, [%r42];
+    add.u32 %r44, %r32, %r32;
+    add.u32 %r44, %r44, %r44;
+    add.u32 %r44, %r19, %r44;
+    st.shared.f32 [%r44], %f4;
+    add.u32 %r32, %r32, 1;
+    bra cdc;
+op_sq:
+    sub.u32 %r42, %r32, 1;
+    add.u32 %r42, %r42, %r42;
+    add.u32 %r42, %r42, %r42;
+    add.u32 %r42, %r19, %r42;
+    ld.shared.f32 %f4, [%r42];
+    sqrt.rn.f32 %f4, %f4;
+    st.shared.f32 [%r42], %f4;
+    bra cdc;
+op_si:
+    sub.u32 %r42, %r32, 1;
+    add.u32 %r42, %r42, %r42;
+    add.u32 %r42, %r42, %r42;
+    add.u32 %r42, %r19, %r42;
+    ld.shared.f32 %f4, [%r42];
+    sin.approx.f32 %f4, %f4;
+    st.shared.f32 [%r42], %f4;
+    bra cdc;
+cdc:
+    add.u32 %r34, %r34, 1;
+    bra cmd;
+cmdd:
+    // out = top of stack
+    sub.u32 %r42, %r32, 1;
+    add.u32 %r42, %r42, %r42;
+    add.u32 %r42, %r42, %r42;
+    add.u32 %r42, %r19, %r42;
+    ld.shared.f32 %f7, [%r42];
+    // valid flags as 0/1: exponent == 0xff means invalid
+    mov.b32 %r45, %f7;
+    shr.u32 %r45, %r45, 23;
+    and.b32 %r45, %r45, %r58;
+    setp.eq.u32 %p5, %r45, %r58;   // out invalid
+    mov.b32 %r46, %f1;
+    shr.u32 %r46, %r46, 23;
+    and.b32 %r46, %r46, %r58;
+    setp.eq.u32 %p6, %r46, %r58;   // corr invalid
+    mov.u32 %r61, 0;
+    @%p5 mov.u32 %r61, 1;
+    mov.u32 %r62, 0;
+    @%p6 mov.u32 %r62, 1;
+    xor.b32 %r63, %r61, %r62;
+    @%p5 bra inval;
+    @%p6 bra inval;
+    abs.f32 %f8, %f7;
+    abs.f32 %f9, %f1;
+    min.f32 %f10, %f8, %f9;
+    max.f32 %f11, %f8, %f9;
+    mov.f32 %f12, 0f3f800000;
+    setp.eq.f32 %p7, %f11, 0f00000000;
+    @!%p7 div.rn.f32 %f12, %f10, %f11;
+    mul.f32 %f13, %f7, %f1;
+    setp.lt.f32 %p8, %f13, 0f00000000;
+    mov.f32 %f14, 0f00000000;
+    @%p8 mov.f32 %f14, 0f44634000;
+    mul.f32 %f15, 0f461c4000, %f12;
+    sub.f32 %f15, %f15, %f14;
+    add.f32 %f15, %f15, 0f3f000000;
+    cvt.rzi.s32.f32 %r47, %f15;
+    mov.u32 %r48, 10000;
+    setp.gt.s32 %p9, %r47, %r48;
+    @%p9 mov.u32 %r47, 10000;
+    add.u32 %r30, %r30, %r47;
+    bra accc;
+inval:
+    // %r63 != 0 -> mismatch -> -10000, else both-invalid -> +10000
+    setp.ne.u32 %p10, %r63, 0;
+    @%p10 add.u32 %r30, %r30, 4294867296;
+    @!%p10 add.u32 %r30, %r30, 10000;
+accc:
+    add.u32 %r31, %r31, 64;
+    bra exp;
+expd:
+    // warp reduce %r30
+    mov.u32 %r20, %r30;
+    shfl.sync.down.b32 %r59, %r20, 16, 32, 0xffffffff;
+    add.u32 %r20, %r20, %r59;
+    shfl.sync.down.b32 %r59, %r20, 8, 32, 0xffffffff;
+    add.u32 %r20, %r20, %r59;
+    shfl.sync.down.b32 %r59, %r20, 4, 32, 0xffffffff;
+    add.u32 %r20, %r20, %r59;
+    shfl.sync.down.b32 %r59, %r20, 2, 32, 0xffffffff;
+    add.u32 %r20, %r20, %r59;
+    shfl.sync.down.b32 %r59, %r20, 1, 32, 0xffffffff;
+    add.u32 %r20, %r20, %r59;
+    and.b32 %r50, %r1, %r57;
+    setp.ne.u32 %p11, %r50, 0;
+    @%p11 bra wrs;
+    shr.u32 %r51, %r1, 5;
+    add.u32 %r52, %r12, 11200;
+    add.u32 %r53, %r51, %r51;
+    add.u32 %r53, %r53, %r53;
+    add.u32 %r52, %r52, %r53;
+    st.shared.u32 [%r52], %r20;
+wrs:
+    bar.sync 0;
+    setp.ne.u32 %p12, %r1, 0;
+    @%p12 bra fin;
+    add.u32 %r54, %r12, 11200;
+    ld.shared.u32 %r55, [%r54];
+    ld.shared.u32 %r56, [%r54+4];
+    add.u32 %r57, %r55, %r56;
+    // diag10: base = rewards + (bid*64)*4
+    mul.lo.u32 %r44, %r0, 64;
+    mul.wide.u32 %rd15, %r44, %r60;
+    add.s64 %rd15, %rd5, %rd15;
+    st.global.u32 [%rd15], %r57;
+    st.global.u32 [%rd15+4], %r55;
+    st.global.u32 [%rd15+8], %r56;
+fin:
+    ret;
+}

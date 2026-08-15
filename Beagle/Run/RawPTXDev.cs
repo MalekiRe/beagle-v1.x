@@ -20,9 +20,9 @@ public static class RawPTXDev
 {
     private const int Exps = 512;
     private static readonly Command[][] Scripts = {
-        new[] { new Command(OpEnum.Load, 0), new Command(OpEnum.Const, 1.5f), new Command(OpEnum.Add) },
-        new[] { new Command(OpEnum.Load, 0), new Command(OpEnum.Dup), new Command(OpEnum.Mul), new Command(OpEnum.Sqrt) },
-        new[] { new Command(OpEnum.Load, 0), new Command(OpEnum.Sin), new Command(OpEnum.Const, 2.0f), new Command(OpEnum.Mul) },
+        new[] { new Command(OpEnum.Load, 0), new Command(OpEnum.Const, 2.0f), new Command(OpEnum.Mul) },
+        new[] { new Command(OpEnum.Load, 0), new Command(OpEnum.Const, 2.0f), new Command(OpEnum.Mul) },
+        new[] { new Command(OpEnum.Load, 0), new Command(OpEnum.Const, 2.0f), new Command(OpEnum.Mul) },
     };
 
     public static int Run(string ptxPath, int benchRepeats = 0)
@@ -64,7 +64,7 @@ public static class RawPTXDev
         api.AllocateMemory(out dStarts, (IntPtr)(starts.Length * 4));
         api.AllocateMemory(out dInputs, (IntPtr)(inputs.Length * 4));
         api.AllocateMemory(out dCorr, (IntPtr)(correct.Length * 4));
-        api.AllocateMemory(out dRew, (IntPtr)(n * 4));
+        api.AllocateMemory(out dRew, (IntPtr)(n * 64 * 4));
         api.AllocateMemory(out dHalf, (IntPtr)4);
         var st = acc.DefaultStream;
         GCHandle h_ops = GCHandle.Alloc(ops, GCHandleType.Pinned); api.MemcpyAsync(dOps, h_ops.AddrOfPinnedObject(), (IntPtr)(ops.Length * 4), st);
@@ -95,12 +95,26 @@ public static class RawPTXDev
         api.LaunchKernel(fn, n, 1, 1, 64, 1, 1, SharedBytes, IntPtr.Zero, argsPtr, IntPtr.Zero);
         acc.Synchronize();
 
-        var gpu = new int[n];
+        var gpu = new int[n * 64];
         GCHandle h_gpu = GCHandle.Alloc(gpu, GCHandleType.Pinned);
-        api.MemcpyAsync(h_gpu.AddrOfPinnedObject(), dRew, (IntPtr)(n * 4), st);
+        api.MemcpyAsync(h_gpu.AddrOfPinnedObject(), dRew, (IntPtr)(n * 64 * 4), st);
         acc.Synchronize();
 
+        Console.WriteLine("sum64=" + gpu.Take(64).Sum());
         for (var o = 0; o < n; o++) Console.WriteLine($"org {o}: cpu={cpu[o]} gpu={gpu[o]} diff={Math.Abs(cpu[o]-gpu[o])}");
+        // per-thread partial comparison for org 0 (thread t handles exps ≡ t mod 64)
+        var cpuPartial = new int[64];
+        for (var o = 0; o < 1; o++)
+            for (var e = 0; e < Exps; e++)
+            {
+                var outv = new CodeMachine().RunCommands(new[] { inputs[e] }, Scripts[o]);
+                var v = outv.IsValidNumber(); var cv = correct[e].IsValidNumber();
+                cpuPartial[e % 64] += v && cv ? fit.FitFunction(outv, correct[e]) : fit.FitFunctionIfInvalid(v, cv);
+            }
+        long diffSum = 0; int mismatchThreads = 0;
+        for (var t = 0; t < 64; t++) { var d = Math.Abs(cpuPartial[t] - gpu[t]); diffSum += d; if (d != 0) mismatchThreads++; }
+        Console.WriteLine($"org0 per-thread: mismatched={mismatchThreads}/64 totalDiff={diffSum}");
+        Console.WriteLine("t: cpu/gpu pairs (first 16)" + string.Join(" ", Enumerable.Range(0, 16).Select(t => $"{t}:{cpuPartial[t]}/{gpu[t]}")));
 
         if (benchRepeats > 0)
         {

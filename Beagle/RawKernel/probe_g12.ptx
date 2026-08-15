@@ -1,0 +1,19 @@
+.version 8.0
+.target sm_80
+.address_size 64
+.shared .align 4 .b8 smem[12288];
+.entry beagle_raw(
+    .param .u32 pn, .param .u64 ps, .param .u64 po, .param .u64 pv,
+    .param .u32 pC, .param .u64 pi, .param .u32 pic, .param .u64 pc,
+    .param .u64 pr, .param .u32 phs, .param .u64 phd, .param .u32 pf)
+{
+  .reg .b32 %r<6>; .reg .b64 %rd<6>;
+  mov.u32 %r0, %ctaid.x;
+  mov.u32 %r1, %tid.x;
+  ld.param.u32 %r2, [pn];
+  cvta.to.shared.u32 %r3, smem;
+  mul.u32 %r4, %r1, 4;
+  add.u32 %r4, %r3, %r4;
+  st.shared.u32 [%r4], %r2;
+  ret;
+}

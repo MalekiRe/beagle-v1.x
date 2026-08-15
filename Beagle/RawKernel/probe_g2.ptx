@@ -1,0 +1,14 @@
+.version 8.0
+.target sm_80
+.address_size 64
+.shared .align 4 .b8 smem[12288];
+.entry t(.param .u64 pr, .param .u32 pn) {
+  .reg .b32 %r<6>; .reg .b64 %rd<6>;
+  mov.u32 %r1, %tid.x;
+  cvta.to.shared.u64 %rd0, smem;
+  mov.b32 %r2, %r1;
+  mul.wide.u32 %rd1, %r2, 4;
+  add.s64 %rd2, %rd0, %rd1;
+  st.shared.u32 [%rd2], %r1;
+  ret;
+}
