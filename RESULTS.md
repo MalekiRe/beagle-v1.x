@@ -186,3 +186,24 @@ Final stable numbers on this branch (default path, 4 reps x 20 gens):
   corr gen      = 0.241 s   (baseline 2.30 s => 9.5x)
   std  births/s = 4,304,708 (baseline 1,266,776 => 3.4x)
   std  gen      = 0.225 s   (baseline 0.795 s => 3.5x)
+
+
+## Phase 8 (perf/software-pipeline v2) - M3: THE single-kernel-launch pipeline
+Implemented the single-launch experiment: ONE kernel covers the whole colony; first-half blocks atomically
+increment a device counter after writing their reward (MemoryScope device release; host polls via a side
+stream + 4-byte CopyToCPU/SpinYIELD loop); the host reads the first half's rewards WHILE the kernel is still
+rating the second half and runs half-0 births on the dedicated persistent worker thread. Single-batch
+assumption with graceful fallback to the two-round path. Also fixed a latent crash: correlation
+linear-regression with <2 valid output samples now keeps identity scale/offset.
+
+Measured (1M, 3 reps x 20 gens, BEAGLE_PIPELINE=2 vs default):
+| metric | baseline | PR main | stable path | M3 single-launch |
+|---|---|---|---|---|
+| corr births/s | 556,255 | 1,533,618 | 5,653,564 | 6,075,315 (10.9x) |
+| corr gen | 2.30 s | 0.79 s | 0.230 s | 0.225 s (10.2x) |
+| std births/s | 1,266,776 | 1,412,400 | 4,511,808 | 4,975,762 (3.9x) |
+| std gen | 0.795 s | 0.693 s | 0.202 s | 0.186 s (4.3x) |
+
+10-min corr projection (linear): ~3.65B births vs 0.33B baseline (~11x).
+M3 note: accelAvg inflates because the generationAcceleratorWatch now also covers the host poll wait;
+the true gen time is genAvg. Poll adds ~10-20ms/gen? (measured accel 0.135->0.162 at corr).

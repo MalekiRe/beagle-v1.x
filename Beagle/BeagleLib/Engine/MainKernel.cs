@@ -27,7 +27,9 @@ public static class MainKernel
 
         ArrayView<int> rewards,
         TFitFunc fitFunc,
-        byte fastMath)
+        byte fastMath,
+        ArrayView<int> halfDone,
+        int halfSplit)
 
         where TFitFunc : struct, IFitFunc
     {
@@ -140,6 +142,14 @@ public static class MainKernel
 
             var total = GroupExtensions.AllReduce<int, AddInt32>(myScore);
             if (Group.IsFirstThread) rewards[(int)Grid.IdxX] = total;
+        }
+
+        //Patch M3: publish first-half completion so the host can start early births (single-launch pipeline)
+        //Patch M3: signal the host when all first-half blocks (orgs [0, halfSplit)) completed their rewards
+        //write, so the CPU can start the first half's births while the rest of the kernel is still running.
+        if (halfSplit > 0 && (int)Grid.IdxX < halfSplit && Group.IsFirstThread)
+        {
+            Atomic.Add(ref halfDone[0], 1);
         }
     }
     #endregion

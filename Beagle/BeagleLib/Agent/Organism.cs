@@ -593,6 +593,13 @@ public class Organism
             }
             Debug.Assert(dblOutputs.Count == dblCorrectOutputs.Count);
             Debug.Assert(dblOutputs.Count >= 2);
+            if (dblOutputs.Count < 2)
+            {
+                //degenerate organism (no valid output pairs): keep the identity scale/offset rather than crash
+                Debug.Assert(false, "CalcScaleAndOffsetIfNeeded with <2 valid samples");
+                SetScaleAndOffset(1, 0);
+                return;
+            }
             float mean = total / dblOutputs.Count;
 
             (double, double) lineRegression = Fit.Line(dblOutputs.ToArray(), dblCorrectOutputs.ToArray());

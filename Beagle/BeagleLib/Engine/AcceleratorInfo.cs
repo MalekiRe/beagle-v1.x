@@ -20,6 +20,8 @@ public class AcceleratorInfo<TFitFunc> : IDisposable where TFitFunc : struct, IF
         DevScriptStarts2.Dispose();
         DevCommands2.Dispose();
         DevRewards2.Dispose();
+        DevHalfDone.Dispose();
+        PollStream?.Dispose();
     }
     #endregion 
 
@@ -46,6 +48,8 @@ public class AcceleratorInfo<TFitFunc> : IDisposable where TFitFunc : struct, IF
     public MemoryBuffer1D<Command, Stride1D.Dense> DevCommands2 { get; set; } = null!;
     public MemoryBuffer1D<int, Stride1D.Dense> DevRewards2 { get; set; } = null!;
 
-    public Action<AcceleratorStream, KernelConfig, uint, ArrayView<int>, ArrayView<Command>, uint, ArrayView<float>, uint, ArrayView<float>, ArrayView<int>, TFitFunc, byte> Kernel { get; set; } = null!;
+    public Action<AcceleratorStream, KernelConfig, uint, ArrayView<int>, ArrayView<Command>, uint, ArrayView<float>, uint, ArrayView<float>, ArrayView<int>, TFitFunc, byte, ArrayView<int>, int> Kernel { get; set; } = null!;
+    public MemoryBuffer1D<int, Stride1D.Dense> DevHalfDone { get; set; } = null!;
+    public AcceleratorStream? PollStream { get; set; }
     #endregion
 }
