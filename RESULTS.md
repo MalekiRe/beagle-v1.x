@@ -77,3 +77,24 @@ storage would break valid genomes. H3 keeps identical first-unused-slot/matching
 | corr CPU cells/s | 5.46M | 9.16M | 9.53M | +74.6% |
 
 Current cost split (corr, 1M colony): ~80% GPU kernel, ~20% CPU (births/mutation/updates).
+
+
+## Phase 3 (branch perf/max-optimizations) - PTX-driven
+Dumped the compiled PTX to find the real walls:
+- barriers: 24 (reductions) -> tried single-barrier warp+staging reduce (J3): NEUTRAL, reverted (not the wall).
+- math: ILGPU already lowers Sin/Cos/Exp/Log to sin.approx/cos.approx/ex2/lg2 - confirms fast-math opt-in is moot here.
+- global memory: every thread re-fetches the same (block-uniform) script -> staged the script into shared memory once per
+  block (J1): corr gen -5%, std gen -2%, kept.
+
+### Phase-3 final (4 reps x 20 gens)
+| metric | baseline | PR main (phase1) | phase2 branch | perf/max (now) |
+|---|---|---|---|---|
+| std births/s | 1,266,776 | 1,412,400 | 1,834,217 | 1,873,189 |
+| std generation | 0.795 s | 0.693 s | 0.560 s | 0.528 s |
+| corr births/s | 556,255 | 1,533,618 | 1,989,146 | 2,051,179 |
+| corr generation | 2.30 s | 0.79 s | 0.66 s | 0.62 s |
+| corr GPU accel | 2.07 s | 0.66 s | 0.52 s | 0.495 s |
+
+Remaining structural cost at 1M colony: ~79% GPU kernel (CodeMachine local-memory stack + dispatch, inherent to the
+32-deep fixed stack), ~21% CPU. Headroom ideas not yet implemented: per-batch double-buffered pipelining (matters at
+5M+ colonies with multiple batches), stack-in-registers via unrolled dispatch, parallel top-K update (last ~4%).
