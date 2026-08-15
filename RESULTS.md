@@ -43,3 +43,37 @@ off by 2 ulp) fails identically on pristine upstream.
 
 git history: f665676 baseline harness -> f74fbee A -> 7d141ac B -> e73c9c2 C ([reverted] 22639b7) -> a88b7cd D
 -> 9c38388 E -> 636aed2 F -> 63cbadd G (HEAD)
+
+
+## Phase 2 (branch perf/hard-optimizations) - "go even harder"
+
+Profile of 1M-colony correlation generation before/after phase 1: GPU kernel ~69% of gen time,
+births/deaths loop ~24% - so the target was per-thread kernel state and reduction structure.
+
+| change | what | measured result (corr, median 3-4 runs) |
+|---|---|---|
+| H2 | correlation single-pass covariance identity (n, sum x, sum y, sum xx, sum xy, sum yy), one reduction round, float accumulators | neutral (fewer barriers, same speed) |
+| H3 | compact clipboard: float values[] + int indices[] + uint occupancy mask, same first-slot semantics | **big**: corr +22% births/s, gen -15%; (ClipboardItem[32] ~384-512B/thread -> ~260B) |
+| H5 | RemoveRedundantCommands localized backtrack (was rescan-from-zero after every rewrite) | small CPU win |
+| H6 | Insert/RemoveAt via overlapping Span.CopyTo (was element-by-element loops) | small CPU win |
+| I | opt-in fast approximate transcendentals (BEAGLE_FAST_MATH=1; poly sin/cos/exp/ln/tanh/pow) | neutral on QuickBenchmark (ILGPU already lowers math ops well) - kept as default-off option |
+
+Safety note: the naive "direct-map" clipboard (values[idx] += mask) from the original suggestion list is NOT
+semantics-safe here: Paste indices are maxCopyIdx+1 and routinely exceed the 32-slot clipboard, so index-keyed
+storage would break valid genomes. H3 keeps identical first-unused-slot/matching-index semantics.
+
+### Final vs pristine baseline (same harness, 4 reps x 20 generations)
+
+| metric | baseline | phase-1 | phase-2 HEAD | vs baseline |
+|---|---|---|---|---|
+| std births/s | 1,266,776 | 1,412,400 | 1,834,217 | +44.8% |
+| std generation time | 0.795 s | 0.693 s | 0.560 s | -29.6% |
+| std GPU cells/s | 1.61M | 1.70M | 2.32M | +44% |
+| corr births/s | 556,255 | 1,533,618 | 1,989,146 | +257.6% |
+| corr deaths/s | 552,297 | 1,547,220 | 1,992,523 | +260.8% |
+| corr generation time | 2.30 s | 0.79 s | 0.66 s | -71.5% |
+| corr GPU accel time | 2.07 s | 0.66 s | 0.52 s | -74.8% |
+| corr GPU cells/s | 0.61M | 1.86M | 2.52M | 4.1x |
+| corr CPU cells/s | 5.46M | 9.16M | 9.53M | +74.6% |
+
+Current cost split (corr, 1M colony): ~80% GPU kernel, ~20% CPU (births/mutation/updates).
