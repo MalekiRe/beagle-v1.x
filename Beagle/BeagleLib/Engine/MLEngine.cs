@@ -315,6 +315,41 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
         }
     }
 
+    //Returns a compact binary dump of the current generation's scoring inputs so a raw-PTX harness can
+    //reproduce the same workload and validate rewards against the engine's (BEAGLE_DUMP=path).
+    private void DumpGenerationData(string dumpDir)
+    {
+        Directory.CreateDirectory(dumpDir);
+        using var meta = File.AppendText(Path.Combine(dumpDir, "meta.txt"));
+        using var io = new FileStream(Path.Combine(dumpDir, "gen.bin"), FileMode.Create, FileAccess.Write);
+        using var w = new BinaryWriter(io);
+        w.Write(_organismsCount);
+        w.Write((int)MLSetup.Current.ExperimentsPerGeneration);
+        w.Write(_inputLabels.Length);
+        w.Write(MLSetup.Current.GetAllowedOperations().Length);
+        // commands flattened with starts
+        var starts = new List<int>();
+        for (var i = 0; i < _organismsCount; i++)
+        {
+            starts.Add(i == 0 ? 0 : starts[i - 1] + _organisms[i-1]!.Commands.Length);
+        }
+        foreach (var s in starts) w.Write(s);
+        foreach (var o in _organisms)
+        {
+            if (o == null) continue;
+            foreach (var c in o.Commands)
+            {
+                w.Write((byte)c.Operation);
+                w.Write(c.ConstValue);
+            }
+        }
+        foreach (var x in _allInputs) w.Write(x);
+        foreach (var c in _correctOutputs) w.Write(c);
+        foreach (var sc in _scores) w.Write(sc);
+        meta.WriteLine($"N={_organismsCount} exps={MLSetup.Current.ExperimentsPerGeneration} ic={_inputLabels.Length} file={dumpDir}/gen.bin");
+        Output.WriteLine("DUMPED to " + dumpDir);
+    }
+
     /// <summary>Quick benchmark: runs a fixed number of generations and reports births/deaths throughput.</summary>
     public void TrainBenchmark(int generations, bool verbose = false)
     {
@@ -349,7 +384,6 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
                 _organismCellCountAtGenStart = _organismsCount;
                 _generationWatch.Restart();
                 TrainingLoopBody();
-                _generationTime = _generationWatch.Elapsed;
                 if (g > 1)
                 {
                     steadyTimeTicks += _generationTime.Ticks;
@@ -1073,28 +1107,39 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
             });
         }
         #endregion
-        //Patch M3 core: ONE kernel launch for the whole colony. First-half blocks signal a device counter
-        //after writing their reward; the host polls that counter on a side stream and reads the first
-        //half's rewards WHILE the kernel is still rating the second half; half-0 births run on the
-        //dedicated worker thread. Single-batch assumption; falls back to the two-round path otherwise.
-        //Drift: percentiles from the first half; the 5% elite re-injection runs after all births.
+        //Patch M3 core: ONE kernel launch for the whole colony; first-half blocks signal a device counter,
+        //the host polls + reads half-0 rewards while the kernel still rates half-1, and half-0 births run
+        //on the dedicated worker. When BEAGLE_DUMP is set, generation 1 runs a serial single-launch pass so
+        //the full organism set can be dumped (all organisms alive, all scores valid) before any births.
         var split = _organismsCount / 2;
         var offsetPercentileIdx = (sbyte)0;
+        var dumpDir = Environment.GetEnvironmentVariable("BEAGLE_DUMP");
+        var dumpMode = !string.IsNullOrEmpty(dumpDir) && _currentGeneration == 1;
         _generationAcceleratorWatch.Restart();
 
         if (LaunchSingleScoringPass(split))
         {
-            WaitUntilHalfScored(split, _accelerators[0]);
-            CopyRewardsRangeToScores(0, split, _accelerators[0], _accelerators[0].PollStream!);
-
-            SetScoresRange(0, split);
-            offsetPercentileIdx = SetupPercentilesAndOffset(split);
-            PostBirthsToWorker(0, split, 0, offsetPercentileIdx);
-            _workerBirthsResult = 0;
-
-            _accelerators[0].Stream.Synchronize();
-            CopyRewardsRangeToScores(split, _organismsCount - split, _accelerators[0], _accelerators[0].Stream);
-            WaitBirthsWorkerDone();
+            if (dumpMode)
+            {
+                _accelerators[0].Stream.Synchronize();
+                CopyRewardsRangeToScores(0, _organismsCount, _accelerators[0], _accelerators[0].Stream);
+                SetScoresRange(0, _organismsCount);
+                DumpGenerationData(dumpDir!);
+                offsetPercentileIdx = SetupPercentilesAndOffset(split);
+                PostBirthsToWorker(0, split, 0, offsetPercentileIdx);
+                WaitBirthsWorkerDone();
+            }
+            else
+            {
+                WaitUntilHalfScored(split, _accelerators[0]);
+                CopyRewardsRangeToScores(0, split, _accelerators[0], _accelerators[0].PollStream!);
+                SetScoresRange(0, split);
+                offsetPercentileIdx = SetupPercentilesAndOffset(split);
+                PostBirthsToWorker(0, split, 0, offsetPercentileIdx);
+                _accelerators[0].Stream.Synchronize();
+                CopyRewardsRangeToScores(split, _organismsCount - split, _accelerators[0], _accelerators[0].Stream);
+                WaitBirthsWorkerDone();
+            }
         }
         else
         {

@@ -1,0 +1,371 @@
+.version 8.0
+.target sm_80
+.address_size 64
+.extern .shared .align 4 .b8 smem[];
+.entry beagle_raw(
+    .param .u32 param_nExp,
+    .param .u64 param_starts,
+    .param .u64 param_ops,
+    .param .u64 param_vals,
+    .param .u32 param_totalCmds,
+    .param .u64 param_inputs,
+    .param .u32 param_ic,
+    .param .u64 param_correct,
+    .param .u64 param_rewards,
+    .param .u32 param_halfSplit,
+    .param .u64 param_halfDone,
+    .param .u32 param_fit)
+{
+    .reg .b32  %r<140>;
+    .reg .f32 %f<72>;
+    .reg .b64 %rd<24>;
+    .reg .pred %p<24>;
+    .local .align 4 .b8 clipLocals[132];
+    .local .align 4 .b8 clipIdxLocals[132];
+
+    mov.u32 %bid, %ctaid.x;
+    mov.u32 %tid, %tid.x;
+    ld.param.u32 %nExp, [param_nExp];
+    ld.param.u32 %tot, [param_totalCmds];
+    ld.param.u32 %ic, [param_ic];
+    ld.param.u32 %hsp, [param_halfSplit];
+    ld.param.u32 %fit, [param_fit];
+    ld.param.u64 %dp0, [param_starts];   cvta.to.global.u64 %dp0, %dp0;
+    ld.param.u64 %dp1, [param_ops];      cvta.to.global.u64 %dp1, %dp1;
+    ld.param.u64 %dp2, [param_vals];     cvta.to.global.u64 %dp2, %dp2;
+    ld.param.u64 %dp3, [param_inputs];   cvta.to.global.u64 %dp3, %dp3;
+    ld.param.u64 %dp4, [param_correct];  cvta.to.global.u64 %dp4, %dp4;
+    ld.param.u64 %dp5, [param_rewards];  cvta.to.global.u64 %dp5, %dp5;
+    ld.param.u64 %dp6, [param_halfDone]; cvta.to.global.u64 %dp6, %dp6;
+    mul.wide.u32 %rd7, %bid, 4;
+    add.s64 %rd7, %dp0, %rd7;
+    ld.global.u32 %myStart, [%rd7];
+    add.u32 %r8, %bid, 1;
+    mov.u32 %r9, %nctaid.x;
+    setp.ge.u32 %p0, %r8, %r9;
+    mul.wide.u32 %rd8, %r8, 4;
+    add.s64 %rd8, %dp0, %rd8;
+    ld.global.u32 %myEnd, [%rd8];
+    @%p0 mov.u32 %myEnd, %tot;
+    sub.u32 %myLen, %myEnd, %myStart;
+    cvta.to.shared.u32 %ss, smem;
+    mov.u32 %i, %tid;
+stage_loop:
+    setp.ge.u32 %p1, %i, %myLen;
+    @%p1 bra.uni stage_done;
+    add.u32 %r11, %myStart, %i;
+    mul.wide.u32 %rd9, %r11, 4;
+    add.s64 %rd10, %dp1, %rd9;
+    add.s64 %rd11, %dp2, %rd9;
+    ld.global.u32 %r12, [%rd10];
+    ld.global.f32 %f0, [%rd11];
+    shl.b32 %r13, %i, 2;
+    add.u32 %r14, %ss, %r13;
+    st.shared.u32 [%r14], %r12;
+    add.u32 %r15, %ss, 1280;
+    add.u32 %r15, %r15, %r13;
+    st.shared.f32 [%r15], %f0;
+    add.u32 %i, %i, 32;
+    bra.uni stage_loop;
+stage_done:
+    bar.sync 0;
+    add.u32 %sst, %ss, 2560;
+    mul.u32 %r16, %tid, 132;
+    add.u32 %sst, %sst, %r16;
+    cvta.to.local.u32 %rcl, clipLocals;
+    cvta.to.local.u32 %rci, clipIdxLocals;
+    mov.u32 %cnt, 0;
+    mov.u32 %mis, 0;
+    mov.u32 %sc, 0;
+    mov.f32 %ax, 0f00000000;   mov.f32 %ay, 0f00000000;
+    mov.f32 %aq, 0f00000000;   mov.f32 %ak, 0f00000000;
+    mov.f32 %av, 0f00000000;
+    mov.u32 %ew, %tid;
+exp_loop:
+    setp.ge.u32 %p2, %ew, %nExp;
+    @%p2 bra.uni exp_done;
+    mov.u32 %sp, 0;
+    mov.u32 %cl, 0;
+    mul.u32 %r18, %ew, %ic;
+    mul.wide.u32 %rd12, %r18, 4;
+    add.s64 %rd13, %dp3, %rd12;
+    mul.wide.u32 %rd14, %ew, 4;
+    add.s64 %rd14, %dp4, %rd14;
+    ld.global.f32 %fc_ptx, [%rd14];
+    mov.u32 %i, 0;
+cmd_loop:
+    setp.ge.u32 %p3, %i, %myLen;
+    @%p3 bra.uni cmd_done;
+    shl.b32 %r19, %i, 2;
+    add.u32 %r20, %ss, %r19;
+    ld.shared.u32 %op, [%r20];
+    add.u32 %r21, %ss, 1284;
+    add.u32 %r21, %r21, %r19;
+    ld.shared.f32 %fv, [%r21];
+
+    setp.eq.u32 %p4, %op, 1;
+    @%p4 bra.uni op_add;
+    setp.eq.u32 %p4, %op, 2;
+    @%p4 bra.uni op_const;
+    setp.eq.u32 %p4, %op, 3;
+    @%p4 bra.uni op_div;
+    setp.eq.u32 %p4, %op, 4;
+    @%p4 bra.uni op_dup;
+    setp.eq.u32 %p4, %op, 5;
+    @%p4 bra.uni op_del;
+    setp.eq.u32 %p4, %op, 6;
+    @%p4 bra.uni op_load;
+    setp.eq.u32 %p4, %op, 7;
+    @%p4 bra.uni op_mul;
+    setp.eq.u32 %p4, %op, 8;
+    @%p4 bra.uni op_sign;
+    setp.eq.u32 %p4, %op, 9;
+    @%p4 bra.uni op_sqrt;
+    setp.eq.u32 %p4, %op, 10;
+    @%p4 bra.uni op_cbrt;
+    setp.eq.u32 %p4, %op, 11;
+    @%p4 bra.uni op_sub;
+    setp.eq.u32 %p4, %op, 12;
+    @%p4 bra.uni op_swap;
+    setp.eq.u32 %p4, %op, 13;
+    @%p4 bra.uni op_paste;
+    setp.eq.u32 %p4, %op, 14;
+    @%p4 bra.uni op_square;
+    setp.eq.u32 %p4, %op, 15;
+    @%p4 bra.uni op_cube;
+    setp.eq.u32 %p4, %op, 16;
+    @%p4 bra.uni op_ln;
+    setp.eq.u32 %p4, %op, 17;
+    @%p4 bra.uni op_sin;
+    setp.eq.u32 %p4, %op, 18;
+    @%p4 bra.uni op_cos;
+    setp.eq.u32 %p4, %op, 19;
+    @%p4 bra.uni op_tan;
+    setp.eq.u32 %p4, %op, 20;
+    @%p4 bra.uni op_arcsin;
+    setp.eq.u32 %p4, %op, 21;
+    @%p4 bra.uni op_arccos;
+    setp.eq.u32 %p4, %op, 22;
+    @%p4 bra.uni op_arctan;
+    setp.eq.u32 %p4, %op, 23;
+    @%p4 bra.uni op_tanh;
+    setp.eq.u32 %p4, %op, 24;
+    @%p4 bra.uni op_exp;
+    setp.eq.u32 %p4, %op, 25;
+    @%p4 bra.uni op_pow;
+    setp.eq.u32 %p4, %op, 26;
+    @%p4 bra.uni op_copy;
+    bra.uni cmd_cont;
+
+op_add:
+    sub.u32 %r30, %sp, 1;  sub.u32 %r31, %sp, 2;
+    ld.shared.f32 %f1, [%sst + %r30*4];
+    ld.shared.f32 %f2, [%sst + %r31*4];
+    add.f32 %f3, %f2, %f1;
+    st.shared.f32 [%sst + %r31*4], %f3;
+    sub.u32 %sp, %sp, 1;  bra.uni cmd_cont;
+op_sub:
+    sub.u32 %r30, %sp, 1;  sub.u32 %r31, %sp, 2;
+    ld.shared.f32 %f1, [%sst + %r30*4];
+    ld.shared.f32 %f2, [%sst + %r31*4];
+    sub.f32 %f3, %f2, %f1;
+    st.shared.f32 [%sst + %r31*4], %f3;
+    sub.u32 %sp, %sp, 1;  bra.uni cmd_cont;
+op_mul:
+    sub.u32 %r30, %sp, 1;  sub.u32 %r31, %sp, 2;
+    ld.shared.f32 %f1, [%sst + %r30*4];
+    ld.shared.f32 %f2, [%sst + %r31*4];
+    mul.f32 %f3, %f2, %f1;
+    st.shared.f32 [%sst + %r31*4], %f3;
+    sub.u32 %sp, %sp, 1;  bra.uni cmd_cont;
+op_div:
+    sub.u32 %r30, %sp, 1;  sub.u32 %r31, %sp, 2;
+    ld.shared.f32 %f1, [%sst + %r30*4];
+    ld.shared.f32 %f2, [%sst + %r31*4];
+    div.rn.f32 %f3, %f2, %f1;
+    st.shared.f32 [%sst + %r31*4], %f3;
+    sub.u32 %sp, %sp, 1;  bra.uni cmd_cont;
+op_const:
+    st.shared.f32 [%sst + %sp*4], %fv;
+    add.u32 %sp, %sp, 1;  bra.uni cmd_cont;
+op_load:
+    cvt.rzi.s32.f32 %r22, %fv;
+    mul.wide.u32 %rd15, %r22, 4;
+    add.s64 %rd15, %rd15, %rd13;
+    ld.global.f32 %f1, [%rd15];
+    st.shared.f32 [%sst + %sp*4], %f1;
+    add.u32 %sp, %sp, 1;  bra.uni cmd_cont;
+op_dup:
+    sub.u32 %r30, %sp, 1;
+    ld.shared.f32 %f1, [%sst + %r30*4];
+    st.shared.f32 [%sst + %sp*4], %f1;
+    add.u32 %sp, %sp, 1;  bra.uni cmd_cont;
+op_del:
+    sub.u32 %sp, %sp, 1;  bra.uni cmd_cont;
+op_sign:
+    sub.u32 %r30, %sp, 1;
+    ld.shared.f32 %f1, [%sst + %r30*4];
+    neg.f32 %f1, %f1;
+    st.shared.f32 [%sst + %r30*4], %f1;  bra.uni cmd_cont;
+op_sqrt:
+    sub.u32 %r30, %sp, 1;
+    ld.shared.f32 %f1, [%sst + %r30*4];
+    sqrt.rn.f32 %f1, %f1;
+    st.shared.f32 [%sst + %r30*4], %f1;  bra.uni cmd_cont;
+op_square:
+    sub.u32 %r30, %sp, 1;
+    ld.shared.f32 %f1, [%sst + %r30*4];
+    mul.f32 %f2, %f1, %f1;
+    st.shared.f32 [%sst + %r30*4], %f2;  bra.uni cmd_cont;
+op_cube:
+    sub.u32 %r30, %sp, 1;
+    ld.shared.f32 %f1, [%sst + %r30*4];
+    mul.f32 %f2, %f1, %f1;
+    mul.f32 %f3, %f2, %f1;
+    st.shared.f32 [%sst + %r30*4], %f3;  bra.uni cmd_cont;
+op_swap:
+    sub.u32 %r30, %sp, 1;  sub.u32 %r31, %sp, 2;
+    ld.shared.f32 %f1, [%sst + %r30*4];
+    ld.shared.f32 %f2, [%sst + %r31*4];
+    st.shared.f32 [%sst + %r30*4], %f2;
+    st.shared.f32 [%sst + %r31*4], %f1;  bra.uni cmd_cont;
+op_cbrt:
+    sub.u32 %r30, %sp, 1;
+    ld.shared.f32 %f1, [%sst + %r30*4];
+    abs.f32 %fa, %f1;
+    lg2.approx.f32 %fb, %fa;
+    mul.f32 %fb, %fb, 0f3eaaaaab;
+    ex2.approx.f32 %fb, %fb;
+    // restore sign via copysign: use sign bit of f1
+    mov.b32 %r60, %f1;
+    mov.b32 %r61, %fb;
+    and.b32 %r60, %r60, 0x80000000;
+    and.b32 %r61, %r61, 0x7fffffff;
+    or.b32 %r61, %r61, %r60;
+    mov.b32 %fb, %r61;
+    st.shared.f32 [%sst + %r30*4], %fb;  bra.uni cmd_cont;
+op_ln:
+    sub.u32 %r30, %sp, 1;
+    ld.shared.f32 %f1, [%sst + %r30*4];
+    lg2.approx.f32 %f2, %f1;
+    mul.f32 %f2, %f2, 0f3f317218;
+    st.shared.f32 [%sst + %r30*4], %f2;  bra.uni cmd_cont;
+op_exp:
+    sub.u32 %r30, %sp, 1;
+    ld.shared.f32 %f1, [%sst + %r30*4];
+    mul.f32 %f2, %f1, 0f3fb8aa3b;
+    ex2.approx.f32 %f2, %f2;
+    st.shared.f32 [%sst + %r30*4], %f2;  bra.uni cmd_cont;
+op_pow:
+    sub.u32 %r30, %sp, 1;  sub.u32 %r31, %sp, 2;
+    ld.shared.f32 %f1, [%sst + %r30*4];
+    ld.shared.f32 %f2, [%sst + %r31*4];
+    lg2.approx.f32 %f3, %f2;
+    mul.f32 %f3, %f3, %f1;
+    ex2.approx.f32 %f3, %f3;
+    st.shared.f32 [%sst + %r31*4], %f3;
+    sub.u32 %sp, %sp, 1;  bra.uni cmd_cont;
+op_sin:
+    sub.u32 %r30, %sp, 1;
+    ld.shared.f32 %f1, [%sst + %r30*4];
+    sin.approx.f32 %f1, %f1;
+    st.shared.f32 [%sst + %r30*4], %f1;  bra.uni cmd_cont;
+op_cos:
+    sub.u32 %r30, %sp, 1;
+    ld.shared.f32 %f1, [%sst + %r30*4];
+    cos.approx.f32 %f1, %f1;
+    st.shared.f32 [%sst + %r30*4], %f1;  bra.uni cmd_cont;
+op_tan:
+    sub.u32 %r30, %sp, 1;
+    ld.shared.f32 %f1, [%sst + %r30*4];
+    sin.approx.f32 %f2, %f1;
+    cos.approx.f32 %f3, %f1;
+    div.rn.f32 %f1, %f2, %f3;
+    st.shared.f32 [%sst + %r30*4], %f1;  bra.uni cmd_cont;
+op_arcsin:
+    sub.u32 %r30, %sp, 1;
+    ld.shared.f32 %f1, [%sst + %r30*4];
+    mul.f32 %f2, %f1, %f1;
+    sub.f32 %f2, 0f3f800000, %f2;
+    sqrt.rn.f32 %f2, %f2;
+    atan2.approx.f32 %f1, %f1, %f2;
+    st.shared.f32 [%sst + %r30*4], %f1;  bra.uni cmd_cont;
+op_arccos:
+    sub.u32 %r30, %sp, 1;
+    ld.shared.f32 %f1, [%sst + %r30*4];
+    mul.f32 %f2, %f1, %f1;
+    sub.f32 %f3, 0f3f800000, %f2;
+    sqrt.rn.f32 %f3, %f3;
+    atan2.approx.f32 %f1, %f3, %f1;
+    st.shared.f32 [%sst + %r30*4], %f1;  bra.uni cmd_cont;
+op_arctan:
+    sub.u32 %r30, %sp, 1;
+    ld.shared.f32 %f1, [%sst + %r30*4];
+    atan2.approx.f32 %f1, %f1, 0f3f800000;
+    st.shared.f32 [%sst + %r30*4], %f1;  bra.uni cmd_cont;
+op_tanh:
+    sub.u32 %r30, %sp, 1;
+    ld.shared.f32 %f1, [%sst + %r30*4];
+    mul.f32 %f2, %f1, 0f40000000;
+    mul.f32 %f2, %f2, 0f3fb8aa3b;
+    ex2.approx.f32 %f2, %f2;
+    add.f32 %f3, %f2, 0f3f800000;
+    sub.f32 %f4, %f2, 0f3f800000;
+    div.rn.f32 %f1, %f4, %f3;
+    st.shared.f32 [%sst + %r30*4], %f1;  bra.uni cmd_cont;
+op_paste:
+    cvt.rzi.s32.f32 %r40, %fv;
+    mov.u32 %s, 0;
+    mov.u32 %found, 0;
+paste_loop:
+    setp.ge.u32 %p6, %s, 32;
+    @%p6 bra.uni paste_done;
+    shl.b32 %r41, 1, %s;
+    and.b32 %r42, %cl, %r41;
+    setp.eq.u32 %p7, %r42, 0;
+    @%p7 bra.uni paste_next;
+    ld.local.u32 %r43, [%rci + %s*4];
+    setp.ne.u32 %p8, %r43, %r40;
+    @%p8 bra.uni paste_next;
+    ld.local.f32 %f6, [%rcl + %s*4];
+    mov.u32 %found, 1;
+    // clear bit s in %cl
+    and.b32 %cl, %cl, %pbits;   // %pbits = ~(1<<s)
+    bra.uni paste_done;
+paste_next:
+    add.u32 %s, %s, 1;
+    bra.uni paste_loop;
+paste_done:
+    setp.eq.u32 %p9, %found, 0;
+    @%p9 mov.f32 %f6, 0f7fc00000;
+    st.shared.f32 [%sst + %sp*4], %f6;
+    add.u32 %sp, %sp, 1;  bra.uni cmd_cont;
+op_copy:
+    // peek top
+    sub.u32 %r30, %sp, 1;
+    ld.shared.f32 %f6, [%sst + %r30*4];
+    cvt.rzi.s32.f32 %r40, %fv;
+    mov.u32 %s, 0;
+copy_loop:
+    setp.ge.u32 %p10, %s, 32;
+    @%p10 bra.uni copy_done;
+    shl.b32 %r41, 1, %s;
+    and.b32 %r42, %cl, %r41;
+    setp.ne.u32 %p11, %r42, 0;
+    @%p11 bra.uni copy_next;
+    st.local.f32 [%rcl + %s*4], %f7;
+    st.local.u32 [%rci + %s*4], %r40;
+    or.b32 %cl, %cl, %r41;
+    bra.uni copy_done;
+copy_next:
+    add.u32 %s, %s, 1;
+    bra.uni copy_loop;
+copy_done:
+    bra.uni cmd_cont;
+cmd_cont:
+    add.u32 %i, %i, 1;
+    bra.uni cmd_loop;
+
+cmd_done:
+    sub.u32 %r30, %sp, 1;
+    ld.shared.f32 %fo, [%sst + %r30*4];
