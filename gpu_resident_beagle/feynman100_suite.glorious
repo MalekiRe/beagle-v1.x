@@ -2,8 +2,8 @@
 //   - Faithful port of Noblis `Beagle/Utils/RunFullFeynman100Suite/Program.cs`
 //   - Reuses the exact shared Glorious v4 engine (`vm`, `genome`, `gpu`, `problems`, `tui`, `engine`)
 //   - Defaults to ALL available CUDA GPUs (`Gpu=all`) and C#-faithful stop/verify semantics (`NoEarlyStop`)
-//   - 4-tier difficulty ladder: Easy (1m) -> Medium (4m) -> Hard (10m) -> VeryHard (30m)
-//       * Easy & Medium: require `ceil(Runs/2)` consecutive passes (5/5); first failure upgrades & resets
+//   - 5-tier difficulty ladder: SuperEasy (10s) -> Easy (1m) -> Medium (4m) -> Hard (10m) -> VeryHard (30m)
+//       * SuperEasy, Easy & Medium: require `ceil(Runs/2)` consecutive passes (5/5); first failure upgrades & resets
 //       * Hard: up to `Runs` (10) trials; stops early at 5 solves (Typical) or once >=1 solve & 5 unreachable (Best);
 //         upgrades to VeryHard only on 0/10
 //       * VeryHard: up to `Runs` (10) trials; same Typical/Best short-circuits, else `<--- NOT SOLVED!`
@@ -12,9 +12,9 @@
 //
 // Usage:
 //   feynman100 [Eq=1..100|1,44,90] [Runs=10] [Gpu=all|0,1]
-//              [EasyMin=1] [MediumMin=4] [HardMin=10] [VeryHardMin=30]
+//              [SuperEasySec=10|0] [NoSuperEasy] [EasyMin=1] [MediumMin=4] [HardMin=10] [VeryHardMin=30]
 //              [EasySec=N] [MediumSec=N] [HardSec=N] [VeryHardSec=N]
-//              [Medium=...] [Hard=...] [VeryHard=...]
+//              [Easy=...] [Medium=...] [Hard=...] [VeryHard=...]
 //              [EarlyStop] [NoEarlyStop] [NoEscMenu] [Tui] [StdFit]
 //              [ColonySize=N] [ResetAfterBirths=N] [Seed=N]
 
@@ -40,13 +40,15 @@ use engine::{
 };
 
 const TIER_NONE: usize = 0;
-const TIER_EASY: usize = 1;
-const TIER_MEDIUM: usize = 2;
-const TIER_HARD: usize = 3;
-const TIER_VERY_HARD: usize = 4;
+const TIER_SUPER_EASY: usize = 1;
+const TIER_EASY: usize = 2;
+const TIER_MEDIUM: usize = 3;
+const TIER_HARD: usize = 4;
+const TIER_VERY_HARD: usize = 5;
 
 fn tier_name(t: usize) -> &'static str {
-    if(t == TIER_EASY) { "Easy" }
+    if(t == TIER_SUPER_EASY) { "SuperEasy" }
+    else if(t == TIER_EASY) { "Easy" }
     else if(t == TIER_MEDIUM) { "Medium" }
     else if(t == TIER_HARD) { "Hard" }
     else if(t == TIER_VERY_HARD) { "VeryHard" }
@@ -153,6 +155,7 @@ fn generate_and_display_results(
     let took_ms = (monotonic() - start_mono) / 1000000;
     let mut sb = String::with_capacity(4096);
     let (mut eq_ran, mut typical_solved, mut best_solved) = (0usize, 0usize, 0usize);
+    let (mut n_se, mut n_ez, mut n_md, mut n_hd, mut n_vh) = (0usize, 0usize, 0usize, 0usize, 0usize);
     for_n(problems.len()) { pi =>
         let eq = problems[pi];
         let idx = eq - 1;
@@ -161,7 +164,14 @@ fn generate_and_display_results(
         let t = ran_as[idx];
         when(r > 0) { eq_ran = eq_ran + 1 };
         when(v >= typical_need) { typical_solved = typical_solved + 1 };
-        when(v > 0) { best_solved = best_solved + 1 };
+        when(v > 0) {
+            best_solved = best_solved + 1;
+            if(t == TIER_SUPER_EASY) { n_se = n_se + 1 }
+            else if(t == TIER_EASY) { n_ez = n_ez + 1 }
+            else if(t == TIER_MEDIUM) { n_md = n_md + 1 }
+            else if(t == TIER_HARD) { n_hd = n_hd + 1 }
+            else when(t == TIER_VERY_HARD) { n_vh = n_vh + 1 }
+        };
         if(t != TIER_NONE) {
             sb.push_str(str_cat(("Equation ", eq, ": ", v, "/", r, " - as ", tier_name(t), " problem")).as_str());
             if(v == 0) { sb.push_str(" <--- NOT SOLVED!\n") } else { sb.push_str("\n") }
@@ -171,7 +181,8 @@ fn generate_and_display_results(
     };
     sb.push_str("----------------------\n");
     sb.push_str(str_cat(("Typical Solved: ", typical_solved, "/", eq_ran, "\n")).as_str());
-    sb.push_str(str_cat(("Best Solved: ", best_solved, "/", eq_ran, "\n\n")).as_str());
+    sb.push_str(str_cat(("Best Solved: ", best_solved, "/", eq_ran, "\n")).as_str());
+    sb.push_str(str_cat(("Tiers (Best): SuperEasy=", n_se, " Easy=", n_ez, " Medium=", n_md, " Hard=", n_hd, " VeryHard=", n_vh, "\n\n")).as_str());
     sb.push_str(str_cat(("Started: ", format_epoch_timestamp(start_epoch, " ").as_str(), "\n")).as_str());
     sb.push_str(str_cat(("Completed: ", format_epoch_timestamp(cur_epoch, " ").as_str(), "\n")).as_str());
     sb.push_str(str_cat(("Took: ", format_duration_hms(took_ms).as_str(), "\n")).as_str());
@@ -180,8 +191,9 @@ fn generate_and_display_results(
     let _ = write_text(str_cat((out_dir, "/results.txt")).as_str(), sb.as_str()); ()
 }
 
-fn tier_stop_sec(tier: usize, easy_s: usize, med_s: usize, hard_s: usize, vhard_s: usize) -> usize {
-    if(tier == TIER_EASY) { easy_s }
+fn tier_stop_sec(tier: usize, se_s: usize, easy_s: usize, med_s: usize, hard_s: usize, vhard_s: usize) -> usize {
+    if(tier == TIER_SUPER_EASY) { se_s }
+    else if(tier == TIER_EASY) { easy_s }
     else if(tier == TIER_MEDIUM) { med_s }
     else if(tier == TIER_HARD) { hard_s }
     else { vhard_s }
@@ -191,12 +203,13 @@ fn main() {
     run_host({
         let a = match(args()) { Ok(v) => v, Err(_) => Vec::new() };
         let mut eq_list: Vec<usize> = Vec::new();
+        let mut easy_list: Vec<usize> = Vec::new();
         let mut med_list: Vec<usize> = Vec::new();
         let mut hard_list: Vec<usize> = Vec::new();
         let mut vhard_list: Vec<usize> = Vec::new();
         let mut gpus: Vec<i32> = Vec::from_array([-1i32]); // default: all available CUDA GPUs
         let (mut runs_per_eq, mut colony_override, mut reset_births) = (10usize, 0usize, 600000000usize);
-        let (mut easy_sec, mut med_sec, mut hard_sec, mut vhard_sec) = (60usize, 240usize, 600usize, 1800usize);
+        let (mut super_easy_sec, mut easy_sec, mut med_sec, mut hard_sec, mut vhard_sec) = (10usize, 60usize, 240usize, 600usize, 1800usize);
         let (mut use_corr, mut no_early_stop, mut no_esc_menu, mut force_tui) = (true, true, false, false);
         let mut base_seed = 0u64;
         let mut out_dir = String::from("AppOutput");
@@ -209,13 +222,16 @@ fn main() {
             else if(s == "tui" or { s == "--tui" }) { force_tui = true }
             else if(s == "earlystop" or { s == "--early-stop" }) { no_early_stop = false }
             else if(s == "noearlystop" or { s == "--no-early-stop" }) { no_early_stop = true }
+            else if(s == "nosupereasy" or { s == "--no-super-easy" }) { super_easy_sec = 0 }
             else if(s == "stdfit") { use_corr = false }
             else if(s.starts_with("eq=")) { eq_list = parse_eq_list(raw.slice(3, raw.len())) }
             else if(s.starts_with("eqs=")) { eq_list = parse_eq_list(raw.slice(4, raw.len())) }
+            else if(s.starts_with("easy=")) { easy_list = parse_eq_list(raw.slice(5, raw.len())) }
             else if(s.starts_with("medium=")) { med_list = parse_eq_list(raw.slice(7, raw.len())) }
             else if(s.starts_with("hard=")) { hard_list = parse_eq_list(raw.slice(5, raw.len())) }
             else if(s.starts_with("veryhard=")) { vhard_list = parse_eq_list(raw.slice(9, raw.len())) }
             else if(s.starts_with("runs=")) { runs_per_eq = parse_usize_clean(raw.slice(5, raw.len()), 10) }
+            else if(s.starts_with("supereasysec=")) { super_easy_sec = parse_usize_clean(raw.slice(13, raw.len()), 10) }
             else if(s.starts_with("easymin=")) { easy_sec = parse_usize_clean(raw.slice(8, raw.len()), 1) * 60 }
             else if(s.starts_with("mediummin=")) { med_sec = parse_usize_clean(raw.slice(10, raw.len()), 4) * 60 }
             else if(s.starts_with("hardmin=")) { hard_sec = parse_usize_clean(raw.slice(8, raw.len()), 10) * 60 }
@@ -263,8 +279,8 @@ fn main() {
         let interactive = force_tui or { not(no_esc_menu) };
 
         println(str_cat((
-            ("\x1b[1;36mGlorious BEAGLE v4 — Full Feynman 100 Suite\x1b[0m (", eq_list.len(), " eqs, ", runs_per_eq, " max runs/eq, Typical=", typical_need),
-            (", Easy=", easy_sec, "s / Medium=", med_sec, "s / Hard=", hard_sec, "s / VeryHard=", vhard_sec, "s"),
+            ("\x1b[1;36mGlorious GPU-Resident BEAGLE — Full Feynman 100 Suite\x1b[0m (", eq_list.len(), " eqs, ", runs_per_eq, " max runs/eq, Typical=", typical_need),
+            (", SuperEasy=", super_easy_sec, "s / Easy=", easy_sec, "s / Medium=", med_sec, "s / Hard=", hard_sec, "s / VeryHard=", vhard_sec, "s"),
             (if(no_early_stop) { ", stop=full-clock)" } else { ", stop=early-on-verified)" })
         )).as_str());
 
@@ -275,12 +291,13 @@ fn main() {
             let mut running_as = if(vhard_list.contains(&eq)) { TIER_VERY_HARD }
                 else if(hard_list.contains(&eq)) { TIER_HARD }
                 else if(med_list.contains(&eq)) { TIER_MEDIUM }
-                else { TIER_EASY };
+                else if(easy_list.contains(&eq) or { super_easy_sec == 0 }) { TIER_EASY }
+                else { TIER_SUPER_EASY };
 
             let mut run_i = 1usize;
             let mut eq_done = false;
             while({ not(eq_done) and { run_i <= runs_per_eq } }) {
-                let stop_s = tier_stop_sec(running_as, easy_sec, med_sec, hard_sec, vhard_sec);
+                let stop_s = tier_stop_sec(running_as, super_easy_sec, easy_sec, med_sec, hard_sec, vhard_sec);
                 trial_seq = trial_seq + 1u64;
                 let trial_seed = int_and(
                     int_wrapping_add(
@@ -340,7 +357,13 @@ fn main() {
                             }
                         } else {
                             // Unsolved (`exitCode == 1` in C#)
-                            if(running_as == TIER_EASY) {
+                            if(running_as == TIER_SUPER_EASY) {
+                                running_as = TIER_EASY;
+                                ran[idx] = 0; validated[idx] = 0;
+                                ran_as[idx] = running_as;
+                                generate_and_display_results(out_dir.as_str(), &eq_list, &validated, &ran, &ran_as, typical_need, start_epoch, start_mono);
+                                run_i = 1
+                            } else if(running_as == TIER_EASY) {
                                 running_as = TIER_MEDIUM;
                                 ran[idx] = 0; validated[idx] = 0;
                                 ran_as[idx] = running_as;
