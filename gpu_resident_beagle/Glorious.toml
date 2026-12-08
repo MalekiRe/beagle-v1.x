@@ -8,6 +8,10 @@ description = "100% GPU-Resident Pure-Glorious Genetic Programming / Symbolic Re
 name = "feynman100"
 entry = "feynman100_suite.glorious"
 
+[[bin]]
+name = "feynman-tui"
+entry = "feynman_tui.glorious"
+
 [build]
 lto = "full"
 opt = 3

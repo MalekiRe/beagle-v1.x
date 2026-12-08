@@ -1,0 +1,1087 @@
+// Pure-Glorious Phone-Friendly Live TUI for GPU-Resident BEAGLE Feynman-100 Runs (`feynman-tui`):
+//   - Zero-interaction live monitor: rich real-time GPU + active-trial telemetry pinned at top,
+//     smooth flicker-free scrolling list below (mouse/touch wheel + Up/Down/PgUp/PgDn, `q` to quit).
+//   - Responsive phone-first layout: reads live terminal `(rows, cols)` via `TIOCGWINSZ` every frame
+//     and strictly clips every line to `cols` visible characters so scrolling NEVER wraps or glitches.
+//   - Synchronized ANSI rendering (`\x1b[?2026h`..`\x1b[?2026l`) in alternate screen buffer.
+//
+// Usage:
+//   feynman-tui [OutDir=PATH] [Log=PATH] [--once] [--width=N] [--height=N]
+
+use std::vec::{Vec};
+use std::host::{
+    run_host, print, args, monotonic, read_text, list_dir,
+    Console, Clock, FileRead, FileList, Process
+};
+use std::process::{Command};
+
+extern "C" {
+    fn isatty(fd: i32) -> i32;
+    fn tcgetattr(fd: i32, termios_p: usize) -> i32;
+    fn tcsetattr(fd: i32, optional_actions: i32, termios_p: usize) -> i32;
+    fn ioctl(fd: i32, req: u64, argp: usize) -> i32;
+    fn poll(fds: usize, nfds: u64, timeout: i32) -> i32;
+    fn read(fd: i32, buf: usize, count: usize) -> i64;
+}
+
+const DEFAULT_OUT_DIR: &str = "/home/malek/Projects/beagle-glorious/gpu_resident_beagle/AppOutput";
+const DEFAULT_LOG_FILE: &str = "/home/malek/.gemini/antigravity-cli/brain/31bb9112-c204-41a6-ad90-2b37751b3571/.system_generated/tasks/task-20266.log";
+
+const TIOCGWINSZ: u64 = 21523u64; // 0x5413 on Linux x86-64
+
+// ANSI palette
+const C_RST: &str   = "\x1b[0m";
+const C_BOLD: &str  = "\x1b[1m";
+const C_DIM: &str   = "\x1b[2m";
+const C_CYAN: &str  = "\x1b[96m";
+const C_GRN: &str   = "\x1b[92m";
+const C_YEL: &str   = "\x1b[93m";
+const C_MAG: &str   = "\x1b[95m";
+const C_RED: &str   = "\x1b[91m";
+const C_WHT: &str   = "\x1b[97m";
+const C_BG_ACT: &str = "\x1b[48;5;236m";
+
+// ---------------------------------------------------------------- Terminal Raw Mode, Size & Scroll Keys
+
+struct TermState {
+    active: Bool,
+    saved: [u32; 16]
+}
+impl Use<[0, *]> for TermState {}
+
+fn term_size(override_w: usize, override_h: usize) -> (usize, usize) {
+    let mut ws = [0u32; 2];
+    let rc = unsafe { ioctl(1i32, TIOCGWINSZ, ptr_address(ptr_const(fixed_ptr(&ws)))) };
+    let mut rows = if(rc == 0i32) { int_and(ws[0], 65535u32) as usize } else { 24usize };
+    let mut cols = if(rc == 0i32) { int_shr(ws[0], 16u32) as usize } else { 80usize };
+    when(rows < 10) { rows = 24 };
+    when(cols < 24) { cols = 48 };
+    when(override_h > 0) { rows = override_h };
+    when(override_w > 0) { cols = override_w };
+    (rows, cols)
+}
+
+fn term_enter() -> TermState {
+    let mut saved = [0u32; 16];
+    let is_t = unsafe { isatty(0i32) != 0i32 and { isatty(1i32) != 0i32 } };
+    if(not(is_t)) {
+        TermState { active: false, saved: saved }
+    } else {
+        let rc = unsafe { tcgetattr(0i32, ptr_address(ptr_const(fixed_ptr(&saved)))) };
+        if(rc != 0i32) {
+            TermState { active: false, saved: saved }
+        } else {
+            let mut raw = saved;
+            // Clear ICANON (0x2) | ECHO (0x8), keep ISIG so Ctrl-C works cleanly.
+            raw[3] = int_and(raw[3], 4294967285u32);
+            raw[5] = int_or(int_and(raw[5], 65535u32), 16777216u32);
+            let _ = unsafe { tcsetattr(0i32, 0i32, ptr_address(ptr_const(fixed_ptr(&raw)))) };
+            TermState { active: true, saved: saved }
+        }
+    }
+}
+
+fn term_leave(ts: TermState) {
+    let TermState { active, saved } = ts;
+    when(active) {
+        let _ = unsafe { tcsetattr(0i32, 0i32, ptr_address(ptr_const(fixed_ptr(&saved)))) }; ()
+    }
+}
+
+// Wait up to `timeout_ms` for stdin input; returns `(quit, scroll_delta, jump_mode)`
+// where `jump_mode`: 0=none, 1=top, 2=bottom. Handles arrows, PgUp/PgDn, Home/End, j/k/g/G, SGR mouse wheel!
+fn poll_scroll_input(active: Bool, timeout_ms: i32, page_sz: usize) -> (Bool, i64, usize) {
+    when(not(active)) { return((false, 0i64, 0usize), @poll_scroll_input) };
+    let mut pfd = [0i32, 1i32];
+    let rc = unsafe { poll(ptr_address(ptr_const(fixed_ptr(&pfd))), 1u64, timeout_ms) };
+    let revents = int_and(int_shr(pfd[1], 16i32), 65535i32);
+    when(rc <= 0i32 or { int_and(revents, 1i32) == 0i32 }) {
+        return((false, 0i64, 0usize), @poll_scroll_input)
+    };
+    let mut buf = [0u8; 128];
+    let n_raw = unsafe { read(0i32, ptr_address(ptr_const(fixed_ptr(&buf))), 128usize) };
+    when(n_raw <= 0i64) { return((false, 0i64, 0usize), @poll_scroll_input) };
+    let n = n_raw as usize;
+    let (mut quit, mut delta, mut jump) = (false, 0i64, 0usize);
+    let mut i = 0usize;
+    while({ i < n }) {
+        let b = int(buf[i]);
+        if(b == 113 or { b == 81 } or { b == 3 }) {
+            // q, Q, Ctrl-C
+            quit = true; i = i + 1
+        } else if(b == 106 or { b == 32 }) {
+            // j / space
+            delta = delta + (if(b == 32) { int(page_sz) } else { 1i64 }); i = i + 1
+        } else if(b == 107) {
+            // k
+            delta = delta - 1i64; i = i + 1
+        } else if(b == 103) {
+            // g -> top
+            jump = 1; i = i + 1
+        } else if(b == 71) {
+            // G -> bottom
+            jump = 2; i = i + 1
+        } else if(b == 27 and { i + 1 < n } and { int(buf[i + 1]) == 91 }) {
+            // CSI sequence: `\x1b[...<final 0x40..0x7E>`
+            let mut j = i + 2;
+            while({ j < n and { let c = int(buf[j]); c < 64 or { c > 126 } } }) { j = j + 1 };
+            if(j < n) {
+                let fin = int(buf[j]);
+                if(fin == 65) { delta = delta - 1i64 }          // Up
+                else if(fin == 66) { delta = delta + 1i64 }     // Down
+                else if(fin == 72) { jump = 1 }                 // Home
+                else if(fin == 70) { jump = 2 }                 // End
+                else if(fin == 126 and { i + 2 < j }) {
+                    let c0 = int(buf[i + 2]);
+                    if(c0 == 53) { delta = delta - int(page_sz) }      // PgUp `\x1b[5~`
+                    else if(c0 == 54) { delta = delta + int(page_sz) } // PgDn `\x1b[6~`
+                    else if(c0 == 49) { jump = 1 }                     // Home `\x1b[1~`
+                    else when(c0 == 52) { jump = 2 }                   // End `\x1b[4~`
+                } else if((fin == 77 or { fin == 109 }) and { i + 3 < j } and { int(buf[i + 2]) == 60 }) {
+                    // SGR mouse `\x1b[<btn;x;yM`: btn 64 = wheel up, btn 65 = wheel down
+                    let mut btn = 0i64;
+                    let mut k = i + 3;
+                    while({ k < j and { int(buf[k]) >= 48 } and { int(buf[k]) <= 57 } }) {
+                        btn = btn * 10i64 + (int(buf[k]) - 48);
+                        k = k + 1
+                    };
+                    if(btn == 64i64) { delta = delta - 3i64 }
+                    else when(btn == 65i64) { delta = delta + 3i64 }
+                } else { () };
+                i = j + 1
+            } else { i = n }
+        } else {
+            i = i + 1
+        }
+    };
+    (quit, delta, jump)
+}
+
+// ---------------------------------------------------------------- String & Parsing Helpers
+
+fn parse_i64_at(s: &str, start: usize) -> (i64, usize) {
+    let bs = s.as_bytes();
+    let mut i = start;
+    let mut acc = 0i64;
+    let mut any = false;
+    while({ i < bs.len() }) {
+        let c = int(bs[i]);
+        if(c >= 48 and { c <= 57 }) {
+            acc = acc * 10i64 + (c - 48);
+            any = true;
+            i = i + 1
+        } else {
+            return((if(any) { acc } else { -1i64 }, i), @parse_i64_at)
+        }
+    };
+    (if(any) { acc } else { -1i64 }, i)
+}
+
+fn trim_ws(s: &str) -> &str {
+    let bs = s.as_bytes();
+    let mut a = 0usize;
+    let mut b = bs.len();
+    while({ a < b and { let c = int(bs[a]); c == 32 or { c == 9 } or { c == 13 } or { c == 10 } } }) { a = a + 1 };
+    while({ b > a and { let c = int(bs[b - 1]); c == 32 or { c == 9 } or { c == 13 } or { c == 10 } } }) { b = b - 1 };
+    s.slice(a, b)
+}
+
+fn strip_ansi(s: &str) -> String {
+    let bs = s.as_bytes();
+    let mut out = String::with_capacity(bs.len());
+    let mut i = 0usize;
+    while({ i < bs.len() }) {
+        let b = int(bs[i]);
+        if(b == 27 and { i + 1 < bs.len() } and { int(bs[i + 1]) == 91 }) {
+            i = i + 2;
+            while({ i < bs.len() and { let c = int(bs[i]); c < 64 or { c > 126 } } }) { i = i + 1 };
+            when(i < bs.len()) { i = i + 1 }
+        } else if(b == 13) {
+            i = i + 1
+        } else {
+            out.push(char(b) else { ' ' });
+            i = i + 1
+        }
+    };
+    out
+}
+
+// Clip plain ASCII string cleanly to `max_w` chars (with `..` ellipsis if truncated).
+fn clip_plain(s: &str, max_w: usize) -> String {
+    let bs = s.as_bytes();
+    if(bs.len() <= max_w) {
+        String::from(s)
+    } else if(max_w <= 2) {
+        String::from(s.slice(0, max_w))
+    } else {
+        str_cat((s.slice(0, max_w - 2), ".."))
+    }
+}
+
+// Append a colored row clipped strictly to `cols` visible characters + `\x1b[0m\x1b[K` so it NEVER wraps!
+struct LineBuilder {
+    buf: String,
+    vis: usize,
+    max_w: usize
+}
+
+fn lb_new(cols: usize) -> LineBuilder {
+    LineBuilder { buf: String::with_capacity(cols + 64), vis: 0, max_w: cols }
+}
+
+fn lb_ansi(lb: &mut LineBuilder, code: &str) {
+    lb.buf.push_str(code)
+}
+
+fn lb_text(lb: &mut LineBuilder, s: &str) {
+    when(lb.vis >= lb.max_w) { return((), @lb_text) };
+    let rem = lb.max_w - lb.vis;
+    let bs = s.as_bytes();
+    let take = if(bs.len() <= rem) { bs.len() } else { rem };
+    lb.buf.push_str(s.slice(0, take));
+    lb.vis = lb.vis + take
+}
+
+fn lb_pad_to(lb: &mut LineBuilder, col: usize) {
+    let target = if(col > lb.max_w) { lb.max_w } else { col };
+    while({ lb.vis < target }) {
+        lb.buf.push(' ');
+        lb.vis = lb.vis + 1
+    }
+}
+
+fn lb_finish(mut lb: LineBuilder) -> String {
+    lb.buf.push_str("\x1b[0m\x1b[K");
+    lb.buf
+}
+
+fn fmt_births_short(b: i64) -> String {
+    if(b < 0) { String::from("--") }
+    else if(b >= 1000000000i64) {
+        let whole = b / 1000000000i64;
+        let dec = (b % 1000000000i64) / 10000000i64;
+        if(dec < 10) { str_cat((whole, ".0", dec, "B")) } else { str_cat((whole, ".", dec, "B")) }
+    } else if(b >= 1000000i64) {
+        let whole = b / 1000000i64;
+        let dec = (b % 1000000i64) / 100000i64;
+        str_cat((whole, ".", dec, "M"))
+    } else if(b >= 1000i64) {
+        str_cat((b / 1000i64, "K"))
+    } else {
+        b.to_string()
+    }
+}
+
+fn fmt_score_pct(sc: i64) -> String {
+    if(sc <= 0) { String::from("0.00%") }
+    else if(sc >= 512000000i64) { String::from("100.000%") }
+    else {
+        // pct * 1000 = sc * 100000 / 512000000 = sc * 100 / 512000 = sc / 5120
+        let permil = (sc * 100000i64) / 512000000i64;
+        let whole = permil / 1000i64;
+        let frac = permil % 1000i64;
+        let pad = if(frac < 10) { "00" } else if(frac < 100) { "0" } else { "" };
+        str_cat((whole, ".", pad, frac, "%"))
+    }
+}
+
+fn make_bar(num: i64, den: i64, width: usize) -> String {
+    let mut fill = if(den <= 0 or { num <= 0 }) { 0usize }
+        else if(num >= den) { width }
+        else { ((num * int(width)) / den) as usize };
+    when(fill > width) { fill = width };
+    let mut s = String::with_capacity(width + 2);
+    s.push('[');
+    for_n(width) { i => s.push(if(i < fill) { '#' } else { '-' }) };
+    s.push(']');
+    s
+}
+
+// ---------------------------------------------------------------- Live Data Models & Parsers
+
+struct EqRow {
+    eq: usize,
+    v: usize,
+    r: usize,
+    tier: String,       // "SuperEasy", "Easy", "Medium", "Hard", "VeryHard", ""
+    not_solved: Bool,
+    last_ms: i64,
+    last_gens: i64,
+    last_births: i64,
+    last_val: String,   // e.g. "128/128"
+    last_latex: String
+}
+
+struct SuiteState {
+    eqs: Vec<EqRow>,
+    typical_s: String,
+    best_s: String,
+    tiers_s: String,
+    took_s: String,
+    n_se: usize,
+    n_ez: usize,
+    n_md: usize,
+    n_hd: usize,
+    n_vh: usize,
+    n_fail: usize,
+    n_done: usize
+}
+
+struct LiveTrial {
+    active: Bool,
+    eq: i64,
+    tier: String,
+    run_s: String,      // "4/10"
+    stop_sec: i64,
+    elapsed_s: i64,
+    gen: i64,
+    resets: i64,
+    score_ms: i64,
+    evo_ms: i64,
+    tot_ms: i64,
+    col: i64,
+    births: i64,
+    top_sc: i64,
+    ever_sc: i64,
+    len: i64,
+    maxval: String,
+    init_ms: i64,
+    last_latex: String
+}
+
+struct GpuInfo {
+    ok: Bool,
+    name: String,
+    util: String,
+    mem_used: String,
+    mem_tot: String,
+    temp: String,
+    watts: String
+}
+
+fn empty_trial() -> LiveTrial {
+    LiveTrial {
+        active: false, eq: 0, tier: String::new(), run_s: String::new(),
+        stop_sec: 0, elapsed_s: 0, gen: 0, resets: 0, score_ms: 0, evo_ms: 0, tot_ms: 0,
+        col: 0, births: 0, top_sc: 0, ever_sc: 0, len: 0, maxval: String::from("0/128"),
+        init_ms: 0, last_latex: String::new()
+    }
+}
+
+fn empty_suite() -> SuiteState {
+    let mut eqs: Vec<EqRow> = Vec::with_capacity(100);
+    let mut e = 1usize;
+    while({ e <= 100 }) {
+        Vec::push(&mut eqs, EqRow {
+            eq: e, v: 0, r: 0, tier: String::new(), not_solved: false,
+            last_ms: -1, last_gens: -1, last_births: -1, last_val: String::new(), last_latex: String::new()
+        });
+        e = e + 1
+    };
+    SuiteState {
+        eqs: eqs, typical_s: String::from("0/0"), best_s: String::from("0/0"),
+        tiers_s: String::new(), took_s: String::from("00:00:00"),
+        n_se: 0, n_ez: 0, n_md: 0, n_hd: 0, n_vh: 0, n_fail: 0, n_done: 0
+    }
+}
+
+fn tier_short(t: &str) -> &'static str {
+    if(t == "SuperEasy") { "SE" }
+    else if(t == "Easy") { "EZ" }
+    else if(t == "Medium") { "MD" }
+    else if(t == "Hard") { "HD" }
+    else if(t == "VeryHard") { "VH" }
+    else { "--" }
+}
+
+fn tier_color(t: &str) -> &'static str {
+    if(t == "SuperEasy") { C_CYAN }
+    else if(t == "Easy") { C_GRN }
+    else if(t == "Medium") { C_YEL }
+    else if(t == "Hard") { C_MAG }
+    else if(t == "VeryHard") { C_RED }
+    else { C_DIM }
+}
+
+fn parse_results_txt(text: &str, st: &mut SuiteState) {
+    let bs = text.as_bytes();
+    let mut pos = 0usize;
+    st.n_se = 0; st.n_ez = 0; st.n_md = 0; st.n_hd = 0; st.n_vh = 0; st.n_fail = 0; st.n_done = 0;
+    while({ pos < bs.len() }) {
+        let mut end = pos;
+        while({ end < bs.len() and { int(bs[end]) != 10 } }) { end = end + 1 };
+        let ln = trim_ws(text.slice(pos, end));
+        if(ln.starts_with("Equation ")) {
+            let (eq_n, p1) = parse_i64_at(ln, 9);
+            when(eq_n >= 1 and { eq_n <= 100 }) {
+                let idx = (eq_n - 1) as usize;
+                // ": V/R"
+                let mut p = p1;
+                while({ p < ln.len() and { int(ln.as_bytes()[p]) < 48 or { int(ln.as_bytes()[p]) > 57 } } }) { p = p + 1 };
+                let (v, p2) = parse_i64_at(ln, p);
+                let (r, _) = if(p2 + 1 < ln.len()) { parse_i64_at(ln, p2 + 1) } else { (0, p2) };
+                st.eqs[idx].v = if(v > 0) { v as usize } else { 0 };
+                st.eqs[idx].r = if(r > 0) { r as usize } else { 0 };
+                let raw_not_sol = match(ln.find("NOT SOLVED")) { Some(_) => true, None => false };
+                let tier_str = match(ln.find(" - as ")) {
+                    Some(k) =>
+                        let rest = ln.slice(k + 6, ln.len());
+                        match(rest.find(" ")) {
+                            Some(sp) => String::from(rest.slice(0, sp)),
+                            None => String::from(rest)
+                        },
+                    None => String::new()
+                };
+                // Only count as truly failed if VeryHard finished with 0 passes (not mid-upgrade `0/0`!).
+                let not_sol = raw_not_sol and { tier_str.as_str() == "VeryHard" } and { st.eqs[idx].r >= 10 };
+                st.eqs[idx].not_solved = not_sol;
+                when(st.eqs[idx].v > 0) {
+                    if(tier_str.as_str() == "SuperEasy") { st.n_se = st.n_se + 1 }
+                    else if(tier_str.as_str() == "Easy") { st.n_ez = st.n_ez + 1 }
+                    else if(tier_str.as_str() == "Medium") { st.n_md = st.n_md + 1 }
+                    else if(tier_str.as_str() == "Hard") { st.n_hd = st.n_hd + 1 }
+                    else when(tier_str.as_str() == "VeryHard") { st.n_vh = st.n_vh + 1 }
+                };
+                when(not_sol) { st.n_fail = st.n_fail + 1 };
+                when(st.eqs[idx].v >= 5 or { not_sol }) { st.n_done = st.n_done + 1 };
+                st.eqs[idx].tier = tier_str
+            }
+        } else if(ln.starts_with("Typical Solved:")) {
+            st.typical_s = String::from(trim_ws(ln.slice(15, ln.len())))
+        } else if(ln.starts_with("Best Solved:")) {
+            st.best_s = String::from(trim_ws(ln.slice(12, ln.len())))
+        } else if(ln.starts_with("Tiers (Best):")) {
+            st.tiers_s = String::from(trim_ws(ln.slice(13, ln.len())))
+        } else when(ln.starts_with("Took:")) {
+            st.took_s = String::from(trim_ws(ln.slice(5, ln.len())))
+        };
+        pos = if(end < bs.len()) { end + 1 } else { bs.len() }
+    }
+}
+
+// Parse the tail of the live runner stdout log for current active trial & generation telemetry.
+fn parse_live_log(text: &str) -> LiveTrial {
+    let mut tr = empty_trial();
+    let bs = text.as_bytes();
+    // Only scan the last 24 KB for speed even on multi-hour logs!
+    let mut pos = if(bs.len() > 24576) { bs.len() - 24576 } else { 0 };
+    when(pos > 0) {
+        while({ pos < bs.len() and { int(bs[pos]) != 10 } }) { pos = pos + 1 };
+        when(pos < bs.len()) { pos = pos + 1 }
+    };
+    let mut prev_was_latex_hdr = false;
+    while({ pos < bs.len() }) {
+        let mut end = pos;
+        while({ end < bs.len() and { int(bs[end]) != 10 } }) { end = end + 1 };
+        let clean = strip_ansi(text.slice(pos, end));
+        let ln = trim_ws(clean.as_str());
+        if(prev_was_latex_hdr and { ln.len() > 0 }) {
+            tr.last_latex = String::from(ln);
+            prev_was_latex_hdr = false
+        } else {
+            prev_was_latex_hdr = false
+        };
+        if(ln.starts_with("beagle RunFeynman=")) {
+            tr = empty_trial();
+            tr.active = true;
+            let (eq_n, _) = parse_i64_at(ln, 18);
+            tr.eq = eq_n;
+            match(ln.find("StopAfterSec=")) {
+                Some(k) => let (ss, _) = parse_i64_at(ln, k + 13); tr.stop_sec = ss,
+                None => ()
+            };
+            match(ln.find("[")) {
+                Some(k) =>
+                    let rest = ln.slice(k + 1, ln.len());
+                    match(rest.find(" run ")) {
+                        Some(rk) =>
+                            tr.tier = String::from(rest.slice(0, rk));
+                            let r2 = rest.slice(rk + 5, rest.len());
+                            match(r2.find(",")) {
+                                Some(ck) => tr.run_s = String::from(r2.slice(0, ck)),
+                                None => ()
+                            },
+                        None => ()
+                    },
+                None => ()
+            }
+        } else if(ln.starts_with("Created initial colony")) {
+            match(ln.find(" in ")) {
+                Some(k) => let (ms, _) = parse_i64_at(ln, k + 4); tr.init_ms = ms,
+                None => ()
+            }
+        } else if(ln.starts_with("[") and { match(ln.find("] Gen ")) { Some(_) => true, None => false } }) {
+            let (es, _) = parse_i64_at(ln, 1);
+            when(es >= 0) { tr.elapsed_s = es };
+            match(ln.find("] Gen ")) {
+                Some(k) => let (g, _) = parse_i64_at(ln, k + 6); tr.gen = g,
+                None => ()
+            };
+            match(ln.find(" (r")) {
+                Some(k) => let (rs, _) = parse_i64_at(ln, k + 3); tr.resets = rs,
+                None => ()
+            };
+            match(ln.find("Score ")) {
+                Some(k) => let (sm, _) = parse_i64_at(ln, k + 6); tr.score_ms = sm,
+                None => ()
+            };
+            match(ln.find("Evo ")) {
+                Some(k) => let (em, _) = parse_i64_at(ln, k + 4); tr.evo_ms = em,
+                None => ()
+            };
+            match(ln.find("(tot ")) {
+                Some(k) => let (tm, _) = parse_i64_at(ln, k + 5); tr.tot_ms = tm,
+                None => ()
+            };
+            match(ln.find("| col ")) {
+                Some(k) => let (c, _) = parse_i64_at(ln, k + 6); tr.col = c,
+                None => ()
+            };
+            match(ln.find(", births ")) {
+                Some(k) => let (b, _) = parse_i64_at(ln, k + 9); tr.births = b,
+                None => ()
+            };
+            match(ln.find("top=")) {
+                Some(k) => let (ts, _) = parse_i64_at(ln, k + 4); tr.top_sc = ts,
+                None => ()
+            };
+            match(ln.find("ever=")) {
+                Some(k) => let (ev, _) = parse_i64_at(ln, k + 5); tr.ever_sc = ev,
+                None => ()
+            };
+            match(ln.find("(len ")) {
+                Some(k) => let (l, _) = parse_i64_at(ln, k + 5); tr.len = l,
+                None => ()
+            };
+            match(ln.find("maxval=")) {
+                Some(k) =>
+                    let rest = ln.slice(k + 7, ln.len());
+                    match(rest.find(")")) {
+                        Some(p) => tr.maxval = String::from(rest.slice(0, p)),
+                        None => tr.maxval = String::from(rest)
+                    },
+                None => ()
+            }
+        } else if(ln.starts_with("LaTeX: ")) {
+            tr.last_latex = String::from(trim_ws(ln.slice(7, ln.len())))
+        } else when(ln == "Formula as LaTeX:") {
+            prev_was_latex_hdr = true
+        };
+        pos = if(end < bs.len()) { end + 1 } else { bs.len() }
+    };
+    tr
+}
+
+// Scan `AppOutput/` for the latest completed trial file per equation (to show last gens/births/ms/LaTeX!).
+fn enrich_from_trial_files(out_dir: &str, st: &mut SuiteState, cached_files: &mut Vec<String>) / {FileList, FileRead} {
+    let names = match(list_dir(String::from(out_dir))) { Ok(v) => v, Err(_) => return((), @enrich_from_trial_files) };
+    // Pick lexicographically newest file per Eq1..Eq100 (filenames contain UTC timestamps!).
+    let mut newest: Vec<String> = Vec::with_capacity(100);
+    for_n(100) { _ => Vec::push(&mut newest, String::new()) };
+    for_n(names.len()) { i =>
+        let nm = names[i].as_str();
+        when(nm.starts_with("Eq") and { nm.ends_with(".txt") }) {
+            let (eq_n, p1) = parse_i64_at(nm, 2);
+            when(eq_n >= 1 and { eq_n <= 100 } and { p1 < nm.len() } and { int(nm.as_bytes()[p1]) == 45 }) {
+                let idx = (eq_n - 1) as usize;
+                let cur = newest[idx].as_str();
+                // Prefer VERIFIED over NOT-VERIFIED if same Eq, else newer timestamp
+                let nm_ver = nm.ends_with("-VERIFIED.txt");
+                let cur_ver = cur.ends_with("-VERIFIED.txt");
+                let take = cur.len() == 0
+                    or { nm_ver and { not(cur_ver) } }
+                    or { nm_ver == cur_ver and { nm > cur } };
+                when(take) { newest[idx] = String::from(nm) }
+            }
+        }
+    };
+    for_n(100) { idx =>
+        let nm = newest[idx].as_str();
+        when(nm.len() > 0 and { nm != cached_files[idx].as_str() }) {
+            cached_files[idx] = String::from(nm);
+            let path = str_cat((out_dir, "/", nm));
+            match(read_text(path.as_str())) {
+                Ok(txt_s) =>
+                    let txt = txt_s.as_str();
+                    // Parse `Formula as LaTeX:` and `Summary: ...`
+                    match(txt.find("Formula as LaTeX:\n")) {
+                        Some(k) =>
+                            let s0 = k + 18;
+                            let mut e0 = s0;
+                            let tbs = txt.as_bytes();
+                            while({ e0 < tbs.len() and { int(tbs[e0]) != 10 } }) { e0 = e0 + 1 };
+                            st.eqs[idx].last_latex = String::from(trim_ws(txt.slice(s0, e0))),
+                        None => ()
+                    };
+                    match(txt.find("Summary: ")) {
+                        Some(k) =>
+                            let s0 = k + 9;
+                            let mut e0 = s0;
+                            let tbs = txt.as_bytes();
+                            while({ e0 < tbs.len() and { int(tbs[e0]) != 10 } }) { e0 = e0 + 1 };
+                            let sl = txt.slice(s0, e0);
+                            match(sl.find(" passed")) {
+                                Some(pk) => st.eqs[idx].last_val = String::from(trim_ws(sl.slice(0, pk))),
+                                None => ()
+                            };
+                            match(sl.find("gens=")) {
+                                Some(gk) => let (g, _) = parse_i64_at(sl, gk + 5); st.eqs[idx].last_gens = g,
+                                None => ()
+                            };
+                            match(sl.find("births=")) {
+                                Some(bk) => let (b, _) = parse_i64_at(sl, bk + 7); st.eqs[idx].last_births = b,
+                                None => ()
+                            };
+                            match(sl.find("wall-clock: ")) {
+                                Some(wk) => let (ms, _) = parse_i64_at(sl, wk + 12); st.eqs[idx].last_ms = ms,
+                                None => ()
+                            },
+                        None => ()
+                    },
+                Err(_) => ()
+            }
+        }
+    }
+}
+
+fn empty_gpu() -> GpuInfo {
+    GpuInfo {
+        ok: false, name: String::new(), util: String::new(),
+        mem_used: String::new(), mem_tot: String::new(), temp: String::new(), watts: String::new()
+    }
+}
+
+fn query_gpu_info() -> GpuInfo / {Process} {
+    let cmd = Command::arg(
+        Command::arg(
+            Command::new("nvidia-smi"),
+            "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw"
+        ),
+        "--format=csv,noheader,nounits"
+    );
+    match(Command::output(cmd)) {
+        Err(_) => empty_gpu(),
+        Ok(fin) =>
+            when(fin.code != 0i32) { return(empty_gpu(), @query_gpu_info) };
+            let txt_s = match(String::from_utf8(fin.stdout)) { Ok(s) => s, Err(_) => return(empty_gpu(), @query_gpu_info) };
+            let txt = txt_s.as_str();
+            let first_end = match(txt.find("\n")) { Some(k) => k, None => txt.len() };
+            let ln = trim_ws(txt.slice(0, first_end));
+            // Split 6 comma-separated fields
+            let mut flds: Vec<String> = Vec::with_capacity(6);
+            let bs = ln.as_bytes();
+            let mut s0 = 0usize;
+            for_n(bs.len() + 1) { i =>
+                when(i == bs.len() or { int(bs[i]) == 44 }) {
+                    Vec::push(&mut flds, String::from(trim_ws(ln.slice(s0, i))));
+                    s0 = i + 1
+                }
+            };
+            when(flds.len() < 6) { return(empty_gpu(), @query_gpu_info) };
+            // Shorten "NVIDIA GeForce RTX 3080" -> "RTX 3080" for phone friendliness!
+            let nm0 = flds[0].as_str();
+            let short_nm = match(nm0.find("RTX ")) {
+                Some(k) => String::from(nm0.slice(k, nm0.len())),
+                None => String::from(nm0)
+            };
+            GpuInfo {
+                ok: true,
+                name: short_nm,
+                util: clone(&flds[1]),
+                mem_used: clone(&flds[2]),
+                mem_tot: clone(&flds[3]),
+                temp: clone(&flds[4]),
+                watts: clone(&flds[5])
+            }
+    }
+}
+
+// ---------------------------------------------------------------- Responsive Phone-First Renderer
+
+fn build_body_lines(st: &SuiteState, tr: &LiveTrial, cols: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::with_capacity(140);
+    let compact = cols < 64;
+
+    // Order: Active equation first, then completed/ran equations (newest first!), then upcoming pending equations.
+    let mut order: Vec<usize> = Vec::with_capacity(100);
+    let act_eq = if(tr.active and { tr.eq >= 1 } and { tr.eq <= 100 }) { tr.eq as usize } else { 0usize };
+    when(act_eq > 0) { Vec::push(&mut order, act_eq - 1) };
+    // Ran equations in reverse order (most recently finished at top so phone shows freshest results immediately!)
+    let mut k = 100usize;
+    while({ k > 0 }) {
+        k = k - 1;
+        let eq_num = k + 1;
+        when(eq_num != act_eq and { st.eqs[k].r > 0 or { st.eqs[k].tier.len() > 0 } }) {
+            Vec::push(&mut order, k)
+        }
+    };
+    // Pending equations in ascending order
+    for_n(100) { i =>
+        let eq_num = i + 1;
+        when(eq_num != act_eq and { st.eqs[i].r == 0 } and { st.eqs[i].tier.len() == 0 }) {
+            Vec::push(&mut order, i)
+        }
+    };
+
+    // Section header for scrollable list
+    let mut hdr = lb_new(cols);
+    lb_ansi(&mut hdr, C_DIM);
+    if(compact) {
+        lb_text(&mut hdr, "EQ    PASS TIER  VAL    GEN   BIRTHS")
+    } else {
+        lb_text(&mut hdr, "EQ    PASS  TIER   VAL     GENS   BIRTHS  TIME    FORMULA")
+    };
+    Vec::push(&mut lines, lb_finish(hdr));
+
+    for_n(order.len()) { oi =>
+        let idx = order[oi];
+        let row = &st.eqs[idx];
+        let is_act = row.eq == act_eq;
+        let is_pending = not(is_act) and { row.r == 0 } and { row.tier.len() == 0 };
+
+        let mut lb = lb_new(cols);
+        when(is_act) { lb_ansi(&mut lb, C_BG_ACT) };
+
+        let t_str = if(is_act and { tr.tier.len() > 0 }) { tr.tier.as_str() } else { row.tier.as_str() };
+        let t_col = if(row.not_solved) { C_RED } else if(is_act) { C_WHT } else { tier_color(t_str) };
+        let t_tag = if(row.not_solved) { "FAIL" } else { tier_short(t_str) };
+
+        if(is_act) {
+            lb_ansi(&mut lb, C_BOLD); lb_ansi(&mut lb, C_YEL); lb_text(&mut lb, "*")
+        } else if(row.v >= 5) {
+            lb_ansi(&mut lb, C_BOLD); lb_ansi(&mut lb, t_col); lb_text(&mut lb, "+")
+        } else if(row.not_solved) {
+            lb_ansi(&mut lb, C_BOLD); lb_ansi(&mut lb, C_RED); lb_text(&mut lb, "!")
+        } else {
+            lb_ansi(&mut lb, C_DIM); lb_text(&mut lb, " ")
+        };
+
+        lb_ansi(&mut lb, if(is_act) { C_WHT } else if(is_pending) { C_DIM } else { t_col });
+        let eq_s = str_cat(("Eq", row.eq));
+        lb_text(&mut lb, eq_s.as_str());
+        lb_pad_to(&mut lb, 6);
+
+        let pr_s = str_cat((row.v, "/", row.r));
+        lb_text(&mut lb, pr_s.as_str());
+        lb_pad_to(&mut lb, if(compact) { 11 } else { 12 });
+
+        lb_ansi(&mut lb, tier_color(t_str));
+        lb_text(&mut lb, t_tag);
+        lb_pad_to(&mut lb, if(compact) { 16 } else { 18 });
+
+        if(is_act) {
+            lb_ansi(&mut lb, C_WHT);
+            if(compact) {
+                let s = str_cat((tr.run_s.as_str(), " ", tr.elapsed_s, "/", tr.stop_sec, "s g", tr.gen));
+                lb_text(&mut lb, s.as_str())
+            } else {
+                let s = str_cat(("RUN ", tr.run_s.as_str(), "  ", tr.elapsed_s, "/", tr.stop_sec, "s  g", tr.gen, "  ", fmt_births_short(tr.births).as_str(), "  ", fmt_score_pct(tr.ever_sc).as_str()));
+                lb_text(&mut lb, s.as_str())
+            }
+        } else if(not(is_pending)) {
+            lb_ansi(&mut lb, if(row.last_val.as_str() == "128/128") { C_GRN } else { C_WHT });
+            let val_s = if(row.last_val.len() > 0) { row.last_val.as_str() } else { "--" };
+            lb_text(&mut lb, val_s);
+            lb_pad_to(&mut lb, if(compact) { 24 } else { 27 });
+
+            lb_ansi(&mut lb, C_DIM);
+            if(row.last_gens >= 0) {
+                let gs = row.last_gens.to_string();
+                lb_text(&mut lb, gs.as_str())
+            } else { lb_text(&mut lb, "--") };
+            lb_pad_to(&mut lb, if(compact) { 30 } else { 34 });
+
+            lb_ansi(&mut lb, C_WHT);
+            lb_text(&mut lb, fmt_births_short(row.last_births).as_str());
+
+            when(not(compact)) {
+                lb_pad_to(&mut lb, 42);
+                lb_ansi(&mut lb, C_DIM);
+                if(row.last_ms >= 0) {
+                    let ts = str_cat((row.last_ms / 1000, ".", (row.last_ms % 1000) / 100, "s"));
+                    lb_text(&mut lb, ts.as_str())
+                } else { lb_text(&mut lb, "--") };
+                lb_pad_to(&mut lb, 50);
+                when(row.last_latex.len() > 0 and { cols > 52 }) {
+                    lb_ansi(&mut lb, C_CYAN);
+                    let fclip = clip_plain(row.last_latex.as_str(), cols - 50);
+                    lb_text(&mut lb, fclip.as_str())
+                }
+            }
+        } else {
+            lb_ansi(&mut lb, C_DIM);
+            lb_text(&mut lb, "pending")
+        };
+
+        Vec::push(&mut lines, lb_finish(lb));
+
+        // On compact phone screens, show the discovered LaTeX formula on a neat indented sub-line for completed eqs!
+        when(compact and { not(is_pending) } and { row.last_latex.len() > 0 } and { cols > 8 }) {
+            let mut flb = lb_new(cols);
+            lb_ansi(&mut flb, C_DIM);
+            lb_text(&mut flb, "  = ");
+            lb_ansi(&mut flb, C_CYAN);
+            let fclip = clip_plain(row.last_latex.as_str(), cols - 4);
+            lb_text(&mut flb, fclip.as_str());
+            Vec::push(&mut lines, lb_finish(flb))
+        }
+    };
+    lines
+}
+
+fn render_frame(
+    st: &SuiteState,
+    tr: &LiveTrial,
+    gpu: &GpuInfo,
+    rows: usize,
+    cols: usize,
+    scroll_in: usize,
+    alt_screen: Bool
+) -> (String, usize, usize) {
+    let compact = cols < 64;
+
+    // 1. Build pinned Header Lines (strictly clipped to `cols`)
+    let mut hdr: Vec<String> = Vec::with_capacity(10);
+
+    // Header 1: Title + Suite Progress Bar + Elapsed
+    let mut h1 = lb_new(cols);
+    lb_ansi(&mut h1, C_BOLD); lb_ansi(&mut h1, C_CYAN);
+    lb_text(&mut h1, if(compact) { "BEAGLE F100 " } else { "GPU-Resident BEAGLE Feynman-100  " });
+    lb_ansi(&mut h1, C_WHT);
+    let bar_w = if(compact) { 10usize } else { 20usize };
+    let pbar = make_bar(int(st.n_done), 100i64, bar_w);
+    lb_text(&mut h1, pbar.as_str());
+    lb_text(&mut h1, " ");
+    let done_s = str_cat((st.n_done, "/100 ", st.took_s.as_str()));
+    lb_text(&mut h1, done_s.as_str());
+    Vec::push(&mut hdr, lb_finish(h1));
+
+    // Header 2: Typical/Best + Tier breakdown
+    let mut h2 = lb_new(cols);
+    lb_ansi(&mut h2, C_BOLD); lb_ansi(&mut h2, C_WHT);
+    let tb = str_cat(("Typ ", st.typical_s.as_str(), " Best ", st.best_s.as_str(), " | "));
+    lb_text(&mut h2, tb.as_str());
+    lb_ansi(&mut h2, C_CYAN); lb_text(&mut h2, str_cat(("SE:", st.n_se, " ")).as_str());
+    lb_ansi(&mut h2, C_GRN);  lb_text(&mut h2, str_cat(("EZ:", st.n_ez, " ")).as_str());
+    lb_ansi(&mut h2, C_YEL);  lb_text(&mut h2, str_cat(("MD:", st.n_md, " ")).as_str());
+    lb_ansi(&mut h2, C_MAG);  lb_text(&mut h2, str_cat(("HD:", st.n_hd, " ")).as_str());
+    lb_ansi(&mut h2, C_RED);  lb_text(&mut h2, str_cat(("VH:", st.n_vh)).as_str());
+    when(st.n_fail > 0) {
+        lb_ansi(&mut h2, C_BOLD); lb_ansi(&mut h2, C_RED);
+        lb_text(&mut h2, str_cat((" FAIL:", st.n_fail)).as_str())
+    };
+    Vec::push(&mut hdr, lb_finish(h2));
+
+    // Header 3: Live GPU Telemetry
+    let mut h3 = lb_new(cols);
+    if(gpu.ok) {
+        lb_ansi(&mut h3, C_GRN); lb_text(&mut h3, gpu.name.as_str());
+        lb_ansi(&mut h3, C_DIM); lb_text(&mut h3, " | ");
+        lb_ansi(&mut h3, C_WHT); lb_text(&mut h3, str_cat((gpu.util.as_str(), "% ")).as_str());
+        lb_ansi(&mut h3, C_CYAN); lb_text(&mut h3, str_cat((gpu.mem_used.as_str(), "/", gpu.mem_tot.as_str(), "M ")).as_str());
+        lb_ansi(&mut h3, C_YEL); lb_text(&mut h3, str_cat((gpu.temp.as_str(), "C ")).as_str());
+        lb_ansi(&mut h3, C_MAG); lb_text(&mut h3, str_cat((gpu.watts.as_str(), "W")).as_str())
+    } else {
+        lb_ansi(&mut h3, C_DIM); lb_text(&mut h3, "GPU telemetry unavailable")
+    };
+    Vec::push(&mut hdr, lb_finish(h3));
+
+    // Divider
+    let mut div1 = lb_new(cols);
+    lb_ansi(&mut div1, C_DIM);
+    for_n(cols) { _ => lb_text(&mut div1, "-") };
+    Vec::push(&mut hdr, lb_finish(div1));
+
+    // Live Active Trial Card (3 lines)
+    if(tr.active) {
+        // Line A: Active Eq + Tier + Run + Timer bar
+        let mut a1 = lb_new(cols);
+        lb_ansi(&mut a1, C_BOLD); lb_ansi(&mut a1, C_YEL);
+        lb_text(&mut a1, str_cat(("NOW Eq", tr.eq)).as_str());
+        lb_ansi(&mut a1, C_RST); lb_ansi(&mut a1, tier_color(tr.tier.as_str()));
+        lb_text(&mut a1, str_cat((" [", tier_short(tr.tier.as_str()), " ", tr.run_s.as_str(), "] ")).as_str());
+        lb_ansi(&mut a1, C_WHT);
+        let tbar = make_bar(tr.elapsed_s, tr.stop_sec, if(compact) { 8usize } else { 16usize });
+        lb_text(&mut a1, str_cat((tbar.as_str(), " ", tr.elapsed_s, "/", tr.stop_sec, "s")).as_str());
+        Vec::push(&mut hdr, lb_finish(a1));
+
+        // Line B: Gen / Timings / Colony / Births / Throughput
+        let mut a2 = lb_new(cols);
+        let rate_str = if(tr.elapsed_s > 0 and { tr.births > 0 }) {
+            let mps10 = (tr.births / tr.elapsed_s) / 100000i64;
+            str_cat((mps10 / 10i64, ".", mps10 % 10i64, "M/s"))
+        } else { String::from("--") };
+        lb_ansi(&mut a2, C_CYAN);
+        lb_text(&mut a2, str_cat(("Gen ", tr.gen, " (r", tr.resets, ") ")).as_str());
+        lb_ansi(&mut a2, C_DIM);
+        lb_text(&mut a2, str_cat((tr.score_ms, "+", tr.evo_ms, "ms ")).as_str());
+        lb_ansi(&mut a2, C_WHT);
+        lb_text(&mut a2, str_cat((fmt_births_short(tr.births).as_str(), " (", rate_str.as_str(), ")")).as_str());
+        when(not(compact)) {
+            lb_ansi(&mut a2, C_DIM);
+            lb_text(&mut a2, str_cat((" col=", fmt_births_short(tr.col).as_str(), " init=", tr.init_ms, "ms")).as_str())
+        };
+        Vec::push(&mut hdr, lb_finish(a2));
+
+        // Line C: Best score / pct / len / maxval
+        let mut a3 = lb_new(cols);
+        lb_ansi(&mut a3, C_GRN);
+        lb_text(&mut a3, str_cat(("Best ", fmt_score_pct(tr.ever_sc).as_str())).as_str());
+        lb_ansi(&mut a3, C_DIM);
+        lb_text(&mut a3, str_cat((" (", tr.ever_sc, ") ")).as_str());
+        lb_ansi(&mut a3, C_WHT);
+        lb_text(&mut a3, str_cat(("len=", tr.len, " val=", tr.maxval.as_str())).as_str());
+        Vec::push(&mut hdr, lb_finish(a3))
+    } else {
+        let mut a1 = lb_new(cols);
+        lb_ansi(&mut a1, C_DIM);
+        lb_text(&mut a1, "Waiting for live trial log...");
+        Vec::push(&mut hdr, lb_finish(a1))
+    };
+
+    // Divider 2
+    let mut div2 = lb_new(cols);
+    lb_ansi(&mut div2, C_DIM);
+    for_n(cols) { _ => lb_text(&mut div2, "-") };
+    Vec::push(&mut hdr, lb_finish(div2));
+
+    // 2. Scrollable Body
+    let body = build_body_lines(st, tr, cols);
+    let hdr_n = hdr.len();
+    let ftr_n = 1usize;
+    let body_h = if(rows > hdr_n + ftr_n) { rows - hdr_n - ftr_n } else { 1usize };
+    let max_scroll = if(body.len() > body_h) { body.len() - body_h } else { 0usize };
+    let scroll = if(scroll_in > max_scroll) { max_scroll } else { scroll_in };
+
+    // 3. Footer Bar (1 pinned line with scroll position!)
+    let mut ftr = lb_new(cols);
+    lb_ansi(&mut ftr, C_BG_ACT); lb_ansi(&mut ftr, C_WHT);
+    let end_row = if(scroll + body_h < body.len()) { scroll + body_h } else { body.len() };
+    let ftxt = if(compact) {
+        str_cat((" ", scroll + 1, "-", end_row, "/", body.len(), "  Scroll:Up/Dn/Wheel  q:Quit"))
+    } else {
+        str_cat((" Rows ", scroll + 1, "-", end_row, " of ", body.len(), "  |  Scroll: Wheel / Up-Dn / PgUp-PgDn / g-G  |  q: Quit  (auto-refresh)"))
+    };
+    lb_text(&mut ftr, ftxt.as_str());
+    lb_pad_to(&mut ftr, cols);
+    let ftr_s = lb_finish(ftr);
+
+    // 4. Assemble exact `rows` lines with synchronized update wrapper (`\x1b[?2026h`..`\x1b[?2026l`)
+    let mut out = String::with_capacity(rows * (cols + 32));
+    when(alt_screen) { out.push_str("\x1b[?2026h\x1b[H") };
+    let mut emitted = 0usize;
+    for_n(hdr_n) { i =>
+        when(emitted < rows) {
+            out.push_str(hdr[i].as_str());
+            emitted = emitted + 1;
+            when(emitted < rows) { out.push('\n') }
+        }
+    };
+    let mut bi = 0usize;
+    while({ bi < body_h and { emitted + 1 < rows } }) {
+        let li = scroll + bi;
+        if(li < body.len()) {
+            out.push_str(body[li].as_str())
+        } else {
+            out.push_str("\x1b[0m\x1b[K")
+        };
+        emitted = emitted + 1;
+        out.push('\n');
+        bi = bi + 1
+    };
+    out.push_str(ftr_s.as_str());
+    when(alt_screen) { out.push_str("\x1b[?2026l") };
+    (out, scroll, max_scroll)
+}
+
+fn main() {
+    run_host({
+        let a = match(args()) { Ok(v) => v, Err(_) => Vec::new() };
+        let mut out_dir = String::from(DEFAULT_OUT_DIR);
+        let mut log_path = String::from(DEFAULT_LOG_FILE);
+        let mut once = false;
+        let (mut ov_w, mut ov_h) = (0usize, 0usize);
+
+        for_range(1, a.len()) { i =>
+            let raw = a[i].as_str();
+            if(raw == "--once") { once = true }
+            else if(raw.starts_with("OutDir=") or { raw.starts_with("outdir=") } or { raw.starts_with("--dir=") }) {
+                let k = match(raw.find("=")) { Some(p) => p + 1, None => 0 };
+                out_dir = String::from(raw.slice(k, raw.len()))
+            } else if(raw.starts_with("Log=") or { raw.starts_with("log=") } or { raw.starts_with("--log=") }) {
+                let k = match(raw.find("=")) { Some(p) => p + 1, None => 0 };
+                log_path = String::from(raw.slice(k, raw.len()))
+            } else if(raw.starts_with("--width=")) {
+                let (w, _) = parse_i64_at(raw, 8);
+                when(w > 0) { ov_w = w as usize }
+            } else when(raw.starts_with("--height=")) {
+                let (h, _) = parse_i64_at(raw, 9);
+                when(h > 0) { ov_h = h as usize }
+            }
+        };
+
+        let mut st = empty_suite();
+        let mut cached_files: Vec<String> = Vec::with_capacity(100);
+        for_n(100) { _ => Vec::push(&mut cached_files, String::new()) };
+
+        let res_path = str_cat((out_dir.as_str(), "/results.txt"));
+        match(read_text(res_path.as_str())) { Ok(t) => parse_results_txt(t.as_str(), &mut st), Err(_) => () };
+        enrich_from_trial_files(out_dir.as_str(), &mut st, &mut cached_files);
+        let mut tr = match(read_text(log_path.as_str())) { Ok(t) => parse_live_log(t.as_str()), Err(_) => empty_trial() };
+        let mut gpu = query_gpu_info();
+
+        if(once) {
+            let (rows, cols) = term_size(ov_w, ov_h);
+            let (frame, _, _) = render_frame(&st, &tr, &gpu, rows, cols, 0, false);
+            print(frame.as_str());
+            print("\n");
+            ()
+        } else {
+            let ts = term_enter();
+            // Enter alternate screen + hide cursor + enable SGR mouse wheel scrolling
+            when(ts.active) { print("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h") };
+
+            let mut scroll = 0usize;
+            let mut last_data_ns = 0i64;
+            let mut last_gpu_ns = monotonic();
+            let mut running = true;
+
+            while({ running }) {
+                let now_ns = monotonic();
+                when(now_ns - last_data_ns >= 350000000i64) {
+                    last_data_ns = now_ns;
+                    match(read_text(res_path.as_str())) { Ok(t) => parse_results_txt(t.as_str(), &mut st), Err(_) => () };
+                    enrich_from_trial_files(out_dir.as_str(), &mut st, &mut cached_files);
+                    tr = match(read_text(log_path.as_str())) { Ok(t) => parse_live_log(t.as_str()), Err(_) => empty_trial() }
+                };
+                when(now_ns - last_gpu_ns >= 2000000000i64) {
+                    last_gpu_ns = now_ns;
+                    gpu = query_gpu_info()
+                };
+
+                let (rows, cols) = term_size(ov_w, ov_h);
+                let (frame, clamped_scroll, max_scroll) = render_frame(&st, &tr, &gpu, rows, cols, scroll, ts.active);
+                scroll = clamped_scroll;
+                print(frame.as_str());
+
+                let page_sz = if(rows > 12) { rows - 10 } else { 5usize };
+                let (quit, delta, jump) = poll_scroll_input(ts.active, 100i32, page_sz);
+                if(quit) {
+                    running = false
+                } else if(jump == 1) {
+                    scroll = 0
+                } else if(jump == 2) {
+                    scroll = max_scroll
+                } else when(delta != 0i64) {
+                    let next = int(scroll) + delta;
+                    scroll = if(next < 0i64) { 0usize }
+                        else if((next as usize) > max_scroll) { max_scroll }
+                        else { next as usize }
+                }
+            };
+
+            when(ts.active) { print("\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l") };
+            term_leave(ts)
+        }
+    })
+}

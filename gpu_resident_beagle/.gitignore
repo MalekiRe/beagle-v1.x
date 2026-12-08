@@ -5,3 +5,6 @@ beagle-glo*
 engine_v2_saved.txt
 *.bak
 *.bgl
+feynman-tui
+AppOutput/
+FeynmanAppOutput_*/
