@@ -19,8 +19,8 @@ use crate::gpu::{
     NONE_U32, MICROCOSM_N, PARTNER_SAMPLES_N, TOTAL_SAMPLES_N,
     u32_to_i32_bits,
     GpuColonyPool, ReduceOut,
-    open_gpu_colony_pool, close_gpu_colony_pool, pool_total_orgs, pool_total_cmds,
-    gpu_init_colony, gpu_score_colony, gpu_reduce_front, gpu_extract_pair, gpu_inject_hof,
+    open_gpu_colony_pool, gpu_pool_update_optbl, close_gpu_colony_pool, pool_total_orgs, pool_total_cmds,
+    gpu_init_colony, gpu_score_colony_launch, gpu_score_colony_sync, gpu_reduce_front, gpu_extract_pair, gpu_inject_hof,
     gpu_sample_meta, gpu_count_layers, gpu_prepare_partners, gpu_reproduce
 };
 use crate::problems::{ProblemSpec, sample_experiments};
@@ -460,6 +460,8 @@ fn hof_insert(hof: &mut Vec<Elite>, cmds: &Vec<u64>, sc: i32) {
 
 // ---------------------------------------------------------------- Exact Noblis Fresh-Sample Adaptive Learning
 
+// Single-pass Noblis Fresh-Sample Adaptive Learning: evaluates `best_raw` ONCE per point (instead of twice),
+// fits `(scale, offset)` directly from the cached raw outputs, and computes errors via `scale * raw + offset`.
 fn apply_adaptive_learning(
     spec: &ProblemSpec,
     best_raw: &Vec<u64>,
@@ -470,13 +472,42 @@ fn apply_adaptive_learning(
     when(best_raw.len() == 0) { return((), @apply_adaptive_learning) };
     let ni = spec.labels.len();
     let (mut adapt_in, mut adapt_tgt) = with_rng(seed) { sample_experiments(spec, ADAPT_SAMPLE_SIZE) };
-    let mut full_best = build_full_cmds(spec, best_raw, &adapt_in, &adapt_tgt);
     let m = adapt_tgt.len();
+    let mut raw_vals: Vec<f64> = Vec::with_capacity(m);
+    let (mut sx, mut sy, mut n_valid) = (0.0, 0.0, 0usize);
+    for_n(m) { i =>
+        let r = eval_commands_f64(&adapt_in, i * ni, best_raw, 0, best_raw.len());
+        Vec::push(&mut raw_vals, r);
+        let t = adapt_tgt[i] as f64;
+        when(is_valid_f64(r) and { is_valid_f64(t) }) {
+            sx = sx + r; sy = sy + t; n_valid = n_valid + 1
+        }
+    };
+    let (mut scale, mut offset) = (1.0, 0.0);
+    when(spec.use_corr_fit and { n_valid >= 2 }) {
+        let (mx, my) = (sx / f64(int(n_valid)), sy / f64(int(n_valid)));
+        let (mut sxy, mut sxx) = (0.0, 0.0);
+        for_n(m) { i =>
+            let r = raw_vals[i];
+            let t = adapt_tgt[i] as f64;
+            when(is_valid_f64(r) and { is_valid_f64(t) }) {
+                let dx = r - mx; let dy = t - my;
+                sxy = sxy + dx * dy; sxx = sxx + dx * dx
+            }
+        };
+        if(sxx == 0.0) { scale = 0.0; offset = my }
+        else {
+            let a = sxy / sxx;
+            let b = my - a * mx;
+            when(is_valid_f64(a) and { is_valid_f64(b) }) { scale = a; offset = b }
+        }
+    };
     let mut errs: Vec<f64> = Vec::with_capacity(m);
     let mut is_bad: Vec<Bool> = Vec::with_capacity(m);
     let (mut max_e, mut sum_e, mut cnt_v) = (0.0, 0.0, 0usize);
     for_n(m) { i =>
-        let pred = eval_commands_f64(&adapt_in, i * ni, &full_best, 0, full_best.len());
+        let r = raw_vals[i];
+        let pred = if(spec.use_corr_fit) { scale * r + offset } else { r };
         let tgt = adapt_tgt[i] as f64;
         let (pv, tv) = (is_valid_f64(pred), is_valid_f64(tgt));
         if(pv and { tv }) {
@@ -510,7 +541,7 @@ fn apply_adaptive_learning(
         }
     };
     free_vec(&mut hard); free_vec(&mut errs); free_vec(&mut is_bad);
-    free_vec(&mut full_best); free_vec(&mut adapt_in); free_vec(&mut adapt_tgt)
+    free_vec(&mut raw_vals); free_vec(&mut adapt_in); free_vec(&mut adapt_tgt)
 }
 
 // ---------------------------------------------------------------- Main 100% GPU-Resident Training Loop
@@ -524,6 +555,20 @@ fn target_colony_size(spec: &ProblemSpec, g_rel: usize) -> usize {
 }
 
 pub fn train_beagle(spec: &ProblemSpec, cfg: &RunConfig) -> Result<BestGenome, String> / {Console, Clock, FileRead, FileWrite, FileChange, Notify} {
+    let ni = spec.labels.len();
+    let n_exps = spec.experiments_per_gen;
+    let op_tbl = build_op_table(&spec.allowed_ops, spec.n_adjunct);
+    let max_col = if(spec.initial_colony_size > spec.steady_colony_size) { spec.initial_colony_size } else { spec.steady_colony_size };
+    let mut pool = match(open_gpu_colony_pool(&cfg.gpus, n_exps, ni, max_col, &op_tbl)) {
+        Ok(g) => g,
+        Err(e) => return(Err(e), @train_beagle)
+    };
+    let res = train_beagle_with_pool(spec, cfg, &mut pool);
+    close_gpu_colony_pool(pool);
+    res
+}
+
+pub fn train_beagle_with_pool(spec: &ProblemSpec, cfg: &RunConfig, pool: &mut GpuColonyPool) -> Result<BestGenome, String> / {Console, Clock, FileRead, FileWrite, FileChange, Notify} {
     let run_start_epoch = now() / 1000000000;
     let save_log = not(cfg.log_dir.is_empty());
     let mut file_log = if(save_log) { String::with_capacity(16384) } else { String::new() };
@@ -535,10 +580,9 @@ pub fn train_beagle(spec: &ProblemSpec, cfg: &RunConfig) -> Result<BestGenome, S
     let adapt_thresh = (max_gen_score / 100i32) * 95i32;
 
     let op_tbl = build_op_table(&spec.allowed_ops, spec.n_adjunct);
-    let max_col = if(spec.initial_colony_size > spec.steady_colony_size) { spec.initial_colony_size } else { spec.steady_colony_size };
-    let mut pool = match(open_gpu_colony_pool(&cfg.gpus, n_exps, ni, max_col, &op_tbl)) {
-        Ok(g) => g,
-        Err(e) => return(Err(e), @train_beagle)
+    match(gpu_pool_update_optbl(pool, &op_tbl)) {
+        Ok(_) => (),
+        Err(e) => return(Err(e), @train_beagle_with_pool)
     };
     let ng = pool.devs.len();
     let fit_name = if(spec.use_corr_fit) { "CorrelationFitFunc" } else { "StdFitFunc" };
@@ -566,17 +610,16 @@ pub fn train_beagle(spec: &ProblemSpec, cfg: &RunConfig) -> Result<BestGenome, S
 
     // Build initial colony 100% ON GPU directly in VRAM!
     let t_init0 = monotonic();
-    match(gpu_init_colony(&mut pool, spec.initial_colony_size, cfg.seed, ni)) {
+    match(gpu_init_colony(pool, spec.initial_colony_size, cfg.seed, ni)) {
         Ok(_) => (),
         Err(e) =>
             when(term.active) { print(ansi_exit()) };
             tui_leave(term);
-            close_gpu_colony_pool(pool);
-            return(Err(e), @train_beagle)
+            return(Err(e), @train_beagle_with_pool)
     };
     let init_ms = (monotonic() - t_init0) / 1000000;
-    let init_orgs = pool_total_orgs(&pool);
-    let init_cmds = pool_total_cmds(&pool);
+    let init_orgs = pool_total_orgs(&*pool);
+    let init_cmds = pool_total_cmds(&*pool);
     when(not(cfg.quiet) and { not(term.active) }) {
         on_log(str_cat(("Created initial colony of ", init_orgs, " organisms (", init_cmds, " cmds) on GPU in ", init_ms, " ms")))
     };
@@ -615,18 +658,23 @@ pub fn train_beagle(spec: &ProblemSpec, cfg: &RunConfig) -> Result<BestGenome, S
             apply_adaptive_learning(spec, &h0.cmds, &mut inputs, &mut targets, int_wrapping_add(gen_seed, 31337u64))
         };
 
-        // 1. Score entire VRAM-resident colony on GPU (ZERO colony PCIe upload!)
+        // 1. Launch VRAM-resident GPU scoring asynchronously, and OVERLAP CPU HOF rescoring while GPU runs!
         let t_gpu0 = monotonic();
-        match(gpu_score_colony(&pool, &inputs, &targets, ni, n_exps, spec.use_corr_fit)) {
+        match(gpu_score_colony_launch(&*pool, &inputs, &targets, ni, n_exps, spec.use_corr_fit)) {
             Ok(_) => (),
             Err(e) => err_msg = e; done = true
+        };
+        when(not(done)) {
+            // 2. Re-score & sort Hall-of-Fame elites on CPU (<= 16 scripts) IN PARALLEL with GPU scoring (0ms wall-clock!)
+            hof_rescore_and_sort(&mut hof, &inputs, &targets, ni, n_exps, spec.use_corr_fit);
+            match(gpu_score_colony_sync(&*pool)) {
+                Ok(_) => (),
+                Err(e) => err_msg = e; done = true
+            }
         };
         let score_ms = (monotonic() - t_gpu0) / 1000000;
 
         when(not(done)) {
-            // 2. Re-score & sort Hall-of-Fame elites on CPU (<= 16 scripts)
-            hof_rescore_and_sort(&mut hof, &inputs, &targets, ni, n_exps, spec.use_corr_fit);
-
             // Inject HOF elites into VRAM every 20 gens BEFORE Front 0 reduction (exact BEAGLE semantics!)
             when(hof.len() > 0 and { (gen % 20) == 0 }) {
                 let mut hscripts: Vec<Vec<u64>> = Vec::with_capacity(hof.len());
@@ -648,7 +696,7 @@ pub fn train_beagle(spec: &ProblemSpec, cfg: &RunConfig) -> Result<BestGenome, S
             let t_evo0 = monotonic();
             // 3. Lock-free GPU Front 0 + Best + Shortest Near-Perfect reduction (832 B D2H per GPU!)
             let near_perf = max_gen_score - 200000i32;
-            let reds = match(gpu_reduce_front(&pool, near_perf)) {
+            let reds = match(gpu_reduce_front(&*pool, near_perf)) {
                 Ok(r) => r,
                 Err(e) => err_msg = e; done = true; Vec::new()
             };
@@ -775,10 +823,10 @@ pub fn train_beagle(spec: &ProblemSpec, cfg: &RunConfig) -> Result<BestGenome, S
                             hof_free_all(&mut hof);
                             highest_since_reset = -2147483647i32;
                             let rseed = int_wrapping_add(gen_seed, int_wrapping_mul(reset_count as u64, 11400714819323198485u64));
-                            match(gpu_init_colony(&mut pool, spec.initial_colony_size, rseed, ni)) {
+                            match(gpu_init_colony(pool, spec.initial_colony_size, rseed, ni)) {
                                 Ok(_) => (), Err(e) => err_msg = e; done = true
                             };
-                            total_births = total_births + pool_total_orgs(&pool);
+                            total_births = total_births + pool_total_orgs(&*pool);
                             births_at_highest = total_births
                         } else {
                             // 6a. Merge global 1-per-length Pareto Front 0 across all GPUs (`O(101 * ng)`)
@@ -813,7 +861,7 @@ pub fn train_beagle(spec: &ProblemSpec, cfg: &RunConfig) -> Result<BestGenome, S
 
                             // 6b. Gather 100 microcosm + 4096 partner candidates on GPU (~50 KB D2H)
                             let per_g_samp = (TOTAL_SAMPLES_N + ng - 1) / ng;
-                            let mut samples = match(gpu_sample_meta(&pool, int_wrapping_add(gen_seed, 777u64), per_g_samp)) {
+                            let mut samples = match(gpu_sample_meta(&*pool, int_wrapping_add(gen_seed, 777u64), per_g_samp)) {
                                 Ok(v) => v, Err(e) => err_msg = e; done = true; Vec::new()
                             };
 
@@ -855,7 +903,7 @@ pub fn train_beagle(spec: &ProblemSpec, cfg: &RunConfig) -> Result<BestGenome, S
                                 free_vec(&mut samples);
 
                                 // 6d. Count organisms per Pareto layer on GPU (128 B D2H!)
-                                let mut layer_sizes = match(gpu_count_layers(&pool, &dev_front_idxs, &cuts_flat, nl)) {
+                                let mut layer_sizes = match(gpu_count_layers(&*pool, &dev_front_idxs, &cuts_flat, nl)) {
                                     Ok(v) => v, Err(e) => err_msg = e; done = true; Vec::new()
                                 };
 
@@ -906,18 +954,18 @@ pub fn train_beagle(spec: &ProblemSpec, cfg: &RunConfig) -> Result<BestGenome, S
                                     };
 
                                     // 6f. Pack global elite partner pool & run 100% GPU reproduction + double-buffer swap!
-                                    let n_partners = match(gpu_prepare_partners(&pool, &partner_idxs)) {
+                                    let n_partners = match(gpu_prepare_partners(&*pool, &partner_idxs)) {
                                         Ok(np) => np, Err(e) => err_msg = e; done = true; 0
                                     };
                                     when(not(done)) {
                                         match(gpu_reproduce(
-                                            &mut pool, &dev_front_orgs, &dev_front_prefixes, &dev_front_totals,
+                                            pool, &dev_front_orgs, &dev_front_prefixes, &dev_front_totals,
                                             &layer_targets_f32, nl, n_partners,
                                             int_wrapping_add(gen_seed, 99991u64), ni
                                         )) {
                                             Ok(_) => (), Err(e) => err_msg = e; done = true
                                         };
-                                        total_births = total_births + pool_total_orgs(&pool)
+                                        total_births = total_births + pool_total_orgs(&*pool)
                                     };
                                     for_n(ng) { g => free_vec(&mut dev_front_orgs[g]); free_vec(&mut dev_front_prefixes[g]) };
                                     free_vec(&mut dev_front_orgs); free_vec(&mut dev_front_prefixes); free_vec(&mut dev_front_totals);
@@ -936,7 +984,7 @@ pub fn train_beagle(spec: &ProblemSpec, cfg: &RunConfig) -> Result<BestGenome, S
 
                     let gen_ms = (monotonic() - t_g0) / 1000000;
                     let evo_ms = (monotonic() - t_evo0) / 1000000;
-                    let col_cnt = pool_total_orgs(&pool);
+                    let col_cnt = pool_total_orgs(&*pool);
                     let elapsed_ms = (monotonic() - t_init0 - paused_ns) / 1000000;
                     if(term.active) {
                         when(gen <= 3 or { done } or { elapsed_ms - last_tui_ms >= 200i64 }) {
@@ -1065,8 +1113,7 @@ pub fn train_beagle(spec: &ProblemSpec, cfg: &RunConfig) -> Result<BestGenome, S
     when(term.active) { print(ansi_exit()) };
     tui_leave(term);
     hof_free_all(&mut hof);
-    close_gpu_colony_pool(pool);
-    when(not(err_msg.is_empty())) { return(Err(err_msg), @train_beagle) };
+    when(not(err_msg.is_empty())) { return(Err(err_msg), @train_beagle_with_pool) };
 
     let (final_cmds, v_pass, v_tot) = if(best_ever.verified) {
         (verified_cmds, 128usize, 128usize)

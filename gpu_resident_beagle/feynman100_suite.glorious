@@ -31,9 +31,11 @@ use std::host::{
     make_dir, list_dir, remove_file, rename_path, write_text,
     Console, Clock, FileRead, FileWrite, FileList, FileChange, FileRename
 };
-use problems::{make_problem};
+use genome::{build_op_table};
+use gpu::{open_gpu_colony_pool, close_gpu_colony_pool};
+use problems::{make_problem, feynman_allowed_ops};
 use engine::{
-    RunConfig, Notify, on_log, train_beagle,
+    RunConfig, Notify, on_log, train_beagle_with_pool,
     format_epoch_timestamp, format_duration_hms
 };
 
@@ -245,6 +247,16 @@ fn main() {
 
         prepare_app_output(out_dir.as_str());
 
+        // Open ONE persistent VRAM-resident GPU pool for the entire Feynman-100 suite (zero CUDA teardown/realloc across trials!).
+        let init_col = if(colony_override > 0) { colony_override } else { 5000000usize };
+        let max_col = if(init_col > 300000usize) { init_col } else { 300000usize };
+        let feynman_ops = feynman_allowed_ops();
+        let base_tbl = build_op_table(&feynman_ops, 1);
+        let mut pool = match(open_gpu_colony_pool(&gpus, 512, 16, max_col, &base_tbl)) {
+            Ok(p) => p,
+            Err(e) => eprintln(str_cat(("Failed to initialize GPU pool: ", e.as_str())).as_str()); exit(1i32)
+        };
+
         let mut validated = Vec::filled(100, 0usize);
         let mut ran = Vec::filled(100, 0usize);
         let mut ran_as = Vec::filled(100, TIER_NONE);
@@ -298,7 +310,7 @@ fn main() {
                     no_early_stop: no_early_stop,
                     log_dir: clone(&out_dir)
                 };
-                let res = handle { train_beagle(&spec, &cfg) }() {
+                let res = handle { train_beagle_with_pool(&spec, &cfg, &mut pool) }() {
                     r => r,
                     on_log(msg) => println(msg.as_str())
                 };
@@ -375,6 +387,7 @@ fn main() {
             }
         };
 
+        close_gpu_colony_pool(pool);
         let archive_dir = str_cat(("FeynmanAppOutput_", format_epoch_timestamp(start_epoch, "-").as_str()));
         match(rename_path(clone(&out_dir), clone(&archive_dir))) {
             Ok(_) => println(str_cat(("Archived suite results to ", archive_dir.as_str(), "/")).as_str()),

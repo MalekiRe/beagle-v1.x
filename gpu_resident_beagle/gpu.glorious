@@ -18,7 +18,7 @@ use std::vec::{Vec};
 use std::num::{FastF32};
 use std::gpu::{
     gpu_tid_x, gpu_bid_x, gpu_bdim_x, gpu_gdim_x, gpu_lane_id, gpu_warp_id,
-    gpu_syncthreads, warp_reduce_sum_f32, warp_reduce_sum_u32,
+    gpu_syncthreads, gpu_syncwarp, warp_reduce_sum_f32, warp_reduce_sum_u32, gpu_shfl_idx_u32,
     gpu_f32_exp2, gpu_f32_log2, gpu_f32_sin, gpu_f32_cos,
     gpu_f32_max, gpu_f32_min, gpu_f32_abs, gpu_f32_from_u32,
     gpu_f32_to_i32, gpu_f32_bits, gpu_f32_from_bits,
@@ -148,6 +148,27 @@ fn gpu_cbrt_f32(x: FastF32) -> FastF32 {
 #[inline(always)]
 fn g_pcg_step(st: u32) -> u32 {
     int_wrapping_add(int_wrapping_mul(st, 747796405u32), 2891336453u32)
+}
+
+// Unconditional 32-lane warp-aggregated global atomic allocation (32x fewer L2 atomics, zero divergence!).
+// ALL 32 lanes in the warp MUST execute this helper unconditionally (pass `val = 0u32` for inactive lanes).
+#[inline(always)]
+fn warp_alloc_u32(counters_ptr: u64, slot: u64, val: u32, lane: u32) -> u32 {
+    gpu_syncwarp(4294967295u32);
+    let mut x = val;
+    let s1 = gpu_shfl_idx_u32(x, if(lane >= 1u32) { lane - 1u32 } else { 0u32 });
+    when(lane >= 1u32) { x = x + s1 };
+    let s2 = gpu_shfl_idx_u32(x, if(lane >= 2u32) { lane - 2u32 } else { 0u32 });
+    when(lane >= 2u32) { x = x + s2 };
+    let s4 = gpu_shfl_idx_u32(x, if(lane >= 4u32) { lane - 4u32 } else { 0u32 });
+    when(lane >= 4u32) { x = x + s4 };
+    let s8 = gpu_shfl_idx_u32(x, if(lane >= 8u32) { lane - 8u32 } else { 0u32 });
+    when(lane >= 8u32) { x = x + s8 };
+    let s16 = gpu_shfl_idx_u32(x, if(lane >= 16u32) { lane - 16u32 } else { 0u32 });
+    when(lane >= 16u32) { x = x + s16 };
+    let total = gpu_shfl_idx_u32(x, 31u32);
+    let base = if(lane == 0u32 and { total > 0u32 }) { gpu_atomic_add_u32(counters_ptr, slot, total) } else { 0u32 };
+    gpu_shfl_idx_u32(base, 0u32) + (x - val)
 }
 
 #[inline(always)]
@@ -820,7 +841,7 @@ const SMEM_MEANS: u32 = 1216u32;
 
 #[inline(never)]
 #[fast_math]
-fn gpu_eval_vm_slow(cmds_ptr: u64, s0_off: u32, n_cmds: u32, inputs_ptr: u64, in_base: u64) -> f32 {
+fn gpu_eval_vm_slow(cmds_ptr: u64, s0_off: u32, n_cmds: u32, inputs_ptr: u64, tid: u32, n_exps: u32) -> f32 {
     let mut stack = [0.0f32; 48];
     let mut sp = 0u32;
     let mut clip_k = [0u32; 16];
@@ -834,7 +855,7 @@ fn gpu_eval_vm_slow(cmds_ptr: u64, s0_off: u32, n_cmds: u32, inputs_ptr: u64, in
         if(op == OP_LOAD) {
             if(sp >= 48u32) { bad = 1u32 } else {
                 let idx = int_and(int_shr(cmd, 8u64), 16777215u64);
-                stack[sp as usize] = gpu_ld_global_f32(inputs_ptr, in_base + idx);
+                stack[sp as usize] = gpu_ld_global_f32(inputs_ptr, idx * (n_exps as u64) + (tid as u64));
                 sp = sp + 1u32
             }
         } else if(op == OP_CONST) {
@@ -935,7 +956,7 @@ fn gpu_eval_vm_slow(cmds_ptr: u64, s0_off: u32, n_cmds: u32, inputs_ptr: u64, in
 
 #[inline(always)]
 #[fast_math]
-fn gpu_eval_smem_vm(cmds_ptr: u64, s0_off: u32, n_cmds: u32, inputs_ptr: u64, in_base: u64) -> f32 {
+fn gpu_eval_smem_vm(cmds_ptr: u64, s0_off: u32, n_cmds: u32, inputs_ptr: u64, tid: u32, n_exps: u32) -> f32 {
     if(n_cmds == 0u32) { gpu_f32_from_bits(2143289344u32) }
     else {
     let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
@@ -954,7 +975,7 @@ fn gpu_eval_smem_vm(cmds_ptr: u64, s0_off: u32, n_cmds: u32, inputs_ptr: u64, in
         if(op == OP_LOAD) {
             if(sp >= 8u32) { need_slow = 1u32 } else {
                 let idx = int_and(int_shr(cmd, 8u64), 16777215u64);
-                let x = gpu_ld_global_f32(inputs_ptr, in_base + idx);
+                let x = gpu_ld_global_f32(inputs_ptr, idx * (n_exps as u64) + (tid as u64));
                 s7 = s6; s6 = s5; s5 = s4; s4 = s3; s3 = s2; s2 = s1; s1 = s0; s0 = x; sp = sp + 1u32
             }
         } else if(op == OP_CONST) {
@@ -1037,7 +1058,7 @@ fn gpu_eval_smem_vm(cmds_ptr: u64, s0_off: u32, n_cmds: u32, inputs_ptr: u64, in
         };
         pc = pc + 1u32
     };
-    if(need_slow != 0u32) { gpu_eval_vm_slow(cmds_ptr, s0_off, n_cmds, inputs_ptr, in_base) } else { s0 }
+    if(need_slow != 0u32) { gpu_eval_vm_slow(cmds_ptr, s0_off, n_cmds, inputs_ptr, tid, n_exps) } else { s0 }
     }
 }
 
@@ -1083,7 +1104,7 @@ pub fn beagle_eval_corr_res(
     };
     gpu_syncthreads();
 
-    let output = gpu_eval_smem_vm(cmds_ptr, s0, n_cmds, inputs_ptr, (tid * n_inputs) as u64);
+    let output = gpu_eval_smem_vm(cmds_ptr, s0, n_cmds, inputs_ptr, tid, n_exps);
     let target = gpu_ld_global_f32(targets_ptr, tid as u64);
     let ov = gpu_is_valid_f32(output);
     let tv = gpu_is_valid_f32(target);
@@ -1149,31 +1170,43 @@ pub fn beagle_eval_corr_res(
         sxx = warp_reduce_sum_f32(l_xx);
         syy = warp_reduce_sum_f32(l_yy);
         when(lane == 0u32) {
-            let sl_raw = if(sxx > 1.0e-36f32 and { syy > 1.0e-36f32 } and { gpu_is_valid_f32(sxy) != 0u32 } and { gpu_is_valid_f32(sxx) != 0u32 }) {
-                (FastF32 { val: sxy } / FastF32 { val: sxx }).val
-            } else { 0.0f32 };
+            let ok2 = sxx > 1.0e-36f32 and { syy > 1.0e-36f32 } and { gpu_is_valid_f32(sxy) != 0u32 } and { gpu_is_valid_f32(sxx) != 0u32 } and { gpu_is_valid_f32(syy) != 0u32 };
+            let sl_raw = if(ok2) { (FastF32 { val: sxy } / FastF32 { val: sxx }).val } else { 0.0f32 };
             let sl = if(gpu_is_valid_f32(sl_raw) != 0u32) { sl_raw } else { 0.0f32 };
-            gpu_st_shared_f32(SMEM_MEANS + 8u32, sl)
+            // Overflow/underflow-safe r^2 = (sxy / sxx) * (sxy / syy); run Pass-3 SSE only when r^2 > 0.99 or r^2 non-finite!
+            let r2_raw = if(ok2) { (FastF32 { val: sl } * (FastF32 { val: sxy } / FastF32 { val: syy })).val } else { 0.0f32 };
+            let r2_ok = gpu_is_valid_f32(r2_raw) != 0u32;
+            let need_sse = if(ok2 and { not(r2_ok) or { r2_raw > 0.99f32 } }) { 1u32 } else { 0u32 };
+            gpu_st_shared_f32(SMEM_MEANS + 8u32, sl);
+            gpu_st_shared_u32(SMEM_MEANS + 12u32, need_sse);
+            gpu_st_shared_f32(SMEM_MEANS + 16u32, if(r2_ok) { r2_raw } else { 0.0f32 })
         }
     };
     gpu_syncthreads();
 
-    let slope = FastF32 { val: gpu_ld_shared_f32(SMEM_MEANS + 8u32) };
-    let resid = if(both_v != 0u32) { (FastF32 { val: 0.0f32 } - slope).fma(dx, dy) } else { FastF32 { val: 0.0f32 } };
-    let w_sse = warp_reduce_sum_f32((resid * resid).val);
-    when(lane == 0u32) { gpu_st_shared_f32(SMEM_WA + int_shl(wid, 2u32), w_sse) };
-    gpu_syncthreads();
+    let need_sse = gpu_ld_shared_u32(SMEM_MEANS + 12u32);
     let mut sse = 0.0f32;
-    when(wid == 0u32) {
-        let l_sse = if(lane < nwarps) { gpu_ld_shared_f32(SMEM_WA + int_shl(lane, 2u32)) } else { 0.0f32 };
-        sse = warp_reduce_sum_f32(l_sse)
+    when(need_sse != 0u32) {
+        let slope = FastF32 { val: gpu_ld_shared_f32(SMEM_MEANS + 8u32) };
+        let resid = if(both_v != 0u32) { (FastF32 { val: 0.0f32 } - slope).fma(dx, dy) } else { FastF32 { val: 0.0f32 } };
+        let w_sse = warp_reduce_sum_f32((resid * resid).val);
+        when(lane == 0u32) { gpu_st_shared_f32(SMEM_WA + int_shl(wid, 2u32), w_sse) };
+        gpu_syncthreads();
+        when(wid == 0u32) {
+            let l_sse = if(lane < nwarps) { gpu_ld_shared_f32(SMEM_WA + int_shl(lane, 2u32)) } else { 0.0f32 };
+            sse = warp_reduce_sum_f32(l_sse)
+        }
     };
 
     when(tid == 0u32) {
-        let ok = gpu_is_valid_f32(sxy) != 0u32 and { gpu_is_valid_f32(sxx) != 0u32 } and { gpu_is_valid_f32(syy) != 0u32 } and { gpu_is_valid_f32(sse) != 0u32 };
+        let ok = gpu_is_valid_f32(sxy) != 0u32 and { gpu_is_valid_f32(sxx) != 0u32 } and { gpu_is_valid_f32(syy) != 0u32 } and { need_sse == 0u32 or { gpu_is_valid_f32(sse) != 0u32 } };
         let score: i32 = if(ok) {
             let u_raw = if(sxx > 1.0e-36f32 and { syy > 1.0e-36f32 }) {
-                (FastF32 { val: sse } / FastF32 { val: syy }).val
+                if(need_sse != 0u32) {
+                    (FastF32 { val: sse } / FastF32 { val: syy }).val
+                } else {
+                    (FastF32 { val: 1.0f32 } - FastF32 { val: gpu_ld_shared_f32(SMEM_MEANS + 16u32) }).val
+                }
             } else { 1.0f32 };
             let u = FastF32 { val: if(gpu_is_valid_f32(u_raw) != 0u32) { gpu_f32_min(1.0f32, gpu_f32_max(0.0f32, u_raw)) } else { 1.0f32 } };
             let p1 = FastF32 { val: 4.0f32 } - u;
@@ -1224,7 +1257,7 @@ pub fn beagle_eval_std_res(
     };
     gpu_syncthreads();
 
-    let output = gpu_eval_smem_vm(cmds_ptr, s0, n_cmds, inputs_ptr, (tid * n_inputs) as u64);
+    let output = gpu_eval_smem_vm(cmds_ptr, s0, n_cmds, inputs_ptr, tid, n_exps);
     let target = gpu_ld_global_f32(targets_ptr, tid as u64);
     let ov = gpu_is_valid_f32(output);
     let tv = gpu_is_valid_f32(target);
@@ -1544,8 +1577,8 @@ pub fn beagle_pack_partners(
         s0 = gpu_ld_global_u32(src_offsets_ptr, org as u64);
         len = gpu_ld_global_u32(src_lens_ptr, org as u64)
     };
+    let dst_off = warp_alloc_u32(counters_ptr, 0u64, if(active) { len } else { 0u32 }, tid);
     when(active) {
-        let dst_off = if(len > 0u32) { gpu_atomic_add_u32(counters_ptr, 0u64, len) } else { 0u32 };
         if(len > 0u32 and { dst_off + len <= max_p_cmds }) {
             gpu_st_global_u32(dst_offsets_ptr, p as u64, dst_off);
             gpu_st_global_u32(dst_lens_ptr, p as u64, len);
@@ -1562,36 +1595,6 @@ pub fn beagle_pack_partners(
 }
 
 // ---------------------------------------------------------------- Kernel 9A: 100%-Parallel Front 0 Reproduction (1 Thread = 1 Child!)
-
-#[inline(always)]
-#[fast_math]
-fn g_make_one_child(
-    tid: u32,
-    src_cmds_ptr: u64,
-    s0: u32,
-    len0: u32,
-    p_offsets_ptr: u64,
-    p_lens_ptr: u64,
-    p_cmds_ptr: u64,
-    n_partners: u32,
-    n_inputs: u32
-) -> u32 {
-    let mut k = 0u32;
-    while({ k < len0 }) {
-        gbuf_st(tid, k, gpu_ld_global_u64(src_cmds_ptr, (s0 + k) as u64));
-        k = k + 1u32
-    };
-    g_set_len(tid, len0);
-    let mut did_xover = 0u32;
-    when(n_partners > 0u32 and { g_rand_bound(tid, 100u32) < 30u32 }) {
-        let pi = g_rand_bound(tid, n_partners);
-        let ps0 = gpu_ld_global_u32(p_offsets_ptr, pi as u64);
-        let plen = gpu_ld_global_u32(p_lens_ptr, pi as u64);
-        did_xover = g_crossover(tid, p_cmds_ptr, ps0, plen)
-    };
-    when(did_xover == 0u32) { g_mutate_script(tid, n_inputs, 1u32) };
-    g_get_len(tid)
-}
 
 #[gpu_kernel]
 #[launch_bounds(32, 4)]
@@ -1678,40 +1681,30 @@ pub fn beagle_reproduce_front(
     }
 }
 
-// ---------------------------------------------------------------- Kernel 9B: Parallel Non-Front-0 Layer Reproduction
+// ---------------------------------------------------------------- Kernel 9B: 2-Pass Compacted Non-Front-0 Layer Reproduction
+// Pass 1 (`smem=0, block=256`, 100% SM occupancy): stochastic child count per org -> warp-aggregated flat parent worklist.
+// Pass 2 (`beagle_reproduce_worklist`, 1 thread = 1 child): 100% active warp lanes, warp-uniform xover/mreps, 32x fewer atomics!
 
 #[gpu_kernel]
-#[launch_bounds(32, 4)]
-#[smem(28672)]
-#[fast_math]
-pub fn beagle_reproduce_layers(
-    op_tbl_ptr: u64,
-    src_offsets_ptr: u64,
+#[launch_bounds(256, 4)]
+#[readonly(0, 1, 2, 3, 4)]
+pub fn beagle_plan_layer_children(
     src_lens_ptr: u64,
-    src_cmds_ptr: u64,
     src_scores_ptr: u64,
     front_idx_ptr: u64,
     layer_cuts_ptr: u64,
     layer_targets_ptr: u64,
-    p_offsets_ptr: u64,
-    p_lens_ptr: u64,
-    p_cmds_ptr: u64,
-    dst_offsets_ptr: u64,
-    dst_lens_ptr: u64,
-    dst_cmds_ptr: u64,
-    counters_ptr: u64,
+    work_parents_ptr: u64,
+    work_cnt_ptr: u64,
     seed: u64,
     n_orgs: u32,
     nl: u32,
-    n_partners: u32,
-    n_inputs: u32,
-    max_orgs: u32,
-    max_cmds: u32
+    max_work: u32
 ) {
     let tid = gpu_tid_x();
-    g_load_optbl_smem(op_tbl_ptr, tid);
-
-    let org = int_shl(gpu_bid_x(), 5u32) + tid;
+    let lane = gpu_lane_id();
+    let org = int_shl(gpu_bid_x(), 8u32) + tid;
+    let mut n_ch = 0u32;
     when(org < n_orgs) {
         let len0 = gpu_ld_global_u32(src_lens_ptr, org as u64);
         when(len0 > 0u32 and { len0 <= 100u32 }) {
@@ -1721,37 +1714,105 @@ pub fn beagle_reproduce_layers(
                 let ly = g_estimate_layer(len0, sc, layer_cuts_ptr, nl);
                 let base_p = gpu_ld_global_f32(layer_targets_ptr, ly as u64);
                 when(base_p > 0.0f32) {
-                    g_st_init(tid, int_wrapping_add(seed, int_wrapping_mul((org as u64) + 1u64, 6364136223846793005u64)));
-                    let u0 = g_rand_f32(tid);
-                    let mut prob = (FastF32 { val: base_p } * (FastF32 { val: 0.75f32 } + FastF32 { val: u0 } * FastF32 { val: 0.5f32 })).val;
-                    let s0 = gpu_ld_global_u32(src_offsets_ptr, org as u64);
-                    while({ prob > 0.0f32 }) {
-                        let mut make_it = 1u32;
-                        when(prob < 1.0f32 and { g_rand_f32(tid) >= prob }) { make_it = 0u32 };
-                        when(make_it != 0u32) {
-                            let clen = g_make_one_child(tid, src_cmds_ptr, s0, len0, p_offsets_ptr, p_lens_ptr, p_cmds_ptr, n_partners, n_inputs);
-                            when(clen > 0u32 and { clen <= 100u32 }) {
-                                let dst_i = gpu_atomic_add_u32(counters_ptr, 0u64, 1u32);
-                                when(dst_i < max_orgs) {
-                                    let cmd_off = gpu_atomic_add_u32(counters_ptr, 1u64, clen);
-                                    if(cmd_off + clen <= max_cmds) {
-                                        gpu_st_global_u32(dst_offsets_ptr, dst_i as u64, cmd_off);
-                                        gpu_st_global_u32(dst_lens_ptr, dst_i as u64, clen);
-                                        let mut k = 0u32;
-                                        while({ k < clen }) {
-                                            gpu_st_global_u64(dst_cmds_ptr, (cmd_off + k) as u64, gbuf_ld(tid, k));
-                                            k = k + 1u32
-                                        }
-                                    } else {
-                                        gpu_st_global_u32(dst_offsets_ptr, dst_i as u64, 0u32);
-                                        gpu_st_global_u32(dst_lens_ptr, dst_i as u64, 0u32)
-                                    }
-                                }
-                            }
-                        };
-                        prob = (FastF32 { val: prob } - FastF32 { val: 1.0f32 }).val
-                    }
+                    let s_mix = int_xor(seed as u32, int_shr(seed, 32u64) as u32);
+                    let mut st = g_pcg_step(int_xor(s_mix, int_wrapping_mul(org + 1u32, 2654435761u32)));
+                    let u0 = g_f32_from_u32(g_pcg_out(st));
+                    let rem = (FastF32 { val: base_p } * (FastF32 { val: 0.75f32 } + FastF32 { val: u0 } * FastF32 { val: 0.5f32 })).val;
+                    let mut w_i = gpu_f32_to_i32(rem);
+                    when(w_i < 0i32) { w_i = 0i32 };
+                    let mut whole = w_i as u32;
+                    when(gpu_f32_from_u32(whole) > rem and { whole > 0u32 }) { whole = whole - 1u32 };
+                    let frac = (FastF32 { val: rem } - FastF32 { val: gpu_f32_from_u32(whole) }).val;
+                    n_ch = whole;
+                    when(frac > 0.0f32) {
+                        st = g_pcg_step(st);
+                        when(g_f32_from_u32(g_pcg_out(st)) < frac) { n_ch = n_ch + 1u32 }
+                    };
+                    when(n_ch > max_work) { n_ch = max_work }
                 }
+            }
+        }
+    };
+    let base = warp_alloc_u32(work_cnt_ptr, 0u64, n_ch, lane);
+    let mut c = 0u32;
+    while({ c < n_ch }) {
+        let slot = base + c;
+        when(slot < max_work) { gpu_st_global_u32(work_parents_ptr, slot as u64, org) };
+        c = c + 1u32
+    }
+}
+
+#[gpu_kernel]
+#[launch_bounds(32, 4)]
+#[smem(28672)]
+#[fast_math]
+pub fn beagle_reproduce_worklist(
+    op_tbl_ptr: u64,
+    src_offsets_ptr: u64,
+    src_lens_ptr: u64,
+    src_cmds_ptr: u64,
+    work_parents_ptr: u64,
+    p_offsets_ptr: u64,
+    p_lens_ptr: u64,
+    p_cmds_ptr: u64,
+    dst_offsets_ptr: u64,
+    dst_lens_ptr: u64,
+    dst_cmds_ptr: u64,
+    counters_ptr: u64,
+    seed: u64,
+    total_children: u32,
+    n_partners: u32,
+    n_inputs: u32,
+    max_orgs: u32,
+    max_cmds: u32
+) {
+    let tid = gpu_tid_x();
+    g_load_optbl_smem(op_tbl_ptr, tid);
+
+    let child_id = int_shl(gpu_bid_x(), 5u32) + tid;
+    let active = child_id < total_children;
+    let mut clen = 0u32;
+    when(active) {
+        let parent_org = gpu_ld_global_u32(work_parents_ptr, child_id as u64);
+        let s0 = gpu_ld_global_u32(src_offsets_ptr, parent_org as u64);
+        let len0 = gpu_ld_global_u32(src_lens_ptr, parent_org as u64);
+        when(len0 > 0u32 and { len0 <= 100u32 }) {
+            g_st_init(tid, int_wrapping_add(seed, int_wrapping_mul((child_id as u64) + 1u64, 6364136223846793005u64)));
+            let bid = gpu_bid_x();
+            let mut k = 0u32;
+            while({ k < len0 }) { gbuf_st(tid, k, gpu_ld_global_u64(src_cmds_ptr, (s0 + k) as u64)); k = k + 1u32 };
+            g_set_len(tid, len0);
+            let mut did_xover = 0u32;
+            when(n_partners > 0u32 and { (bid % 100u32) < 30u32 }) {
+                let pi = g_rand_bound(tid, n_partners);
+                let ps0 = gpu_ld_global_u32(p_offsets_ptr, pi as u64);
+                let plen = gpu_ld_global_u32(p_lens_ptr, pi as u64);
+                did_xover = g_crossover(tid, p_cmds_ptr, ps0, plen)
+            };
+            when(did_xover == 0u32) {
+                let wpct = g_bound_u32(g_pcg_out(g_pcg_step(int_xor(bid, seed as u32))), 100u32);
+                g_mutate_script_reps(tid, n_inputs, g_reps_from_pct(wpct), 1u32)
+            };
+            let nl = g_get_len(tid);
+            when(nl > 0u32 and { nl <= 100u32 }) { clen = nl }
+        }
+    };
+
+    when(clen > 0u32) {
+        let org_idx = gpu_atomic_add_u32(counters_ptr, 0u64, 1u32);
+        when(org_idx < max_orgs) {
+            let cmd_off = gpu_atomic_add_u32(counters_ptr, 1u64, clen);
+            if(cmd_off + clen <= max_cmds) {
+                gpu_st_global_u32(dst_offsets_ptr, org_idx as u64, cmd_off);
+                gpu_st_global_u32(dst_lens_ptr, org_idx as u64, clen);
+                let mut k = 0u32;
+                while({ k < clen }) {
+                    gpu_st_global_u64(dst_cmds_ptr, (cmd_off + k) as u64, gbuf_ld(tid, k));
+                    k = k + 1u32
+                }
+            } else {
+                gpu_st_global_u32(dst_offsets_ptr, org_idx as u64, 0u32);
+                gpu_st_global_u32(dst_lens_ptr, org_idx as u64, 0u32)
             }
         }
     }
@@ -1852,7 +1913,8 @@ pub struct GpuColonyDev {
     fn_count: CudaFunc,
     fn_pack: CudaFunc,
     fn_rep_front: CudaFunc,
-    fn_rep_layers: CudaFunc,
+    fn_plan_layers: CudaFunc,
+    fn_rep_worklist: CudaFunc,
     fn_extract: CudaFunc,
     fn_inject: CudaFunc,
     buf_a: DevColonyBuf,
@@ -1876,6 +1938,8 @@ pub struct GpuColonyDev {
     d_layer_targets: DeviceBuf,
     d_front_orgs: DeviceBuf,
     d_front_prefix: DeviceBuf,
+    d_work_parents: DeviceBuf,
+    d_work_cnt: DeviceBuf,
     d_p_idxs: DeviceBuf,
     d_p_offsets: DeviceBuf,
     d_p_lens: DeviceBuf,
@@ -1946,7 +2010,8 @@ fn open_dev(ordinal: i32, max_exps: usize, max_inputs: usize, cap_orgs: usize, c
     let fn_count = match(module.get_func("beagle_count_layers")) { Ok(f) => f, Err(rc) => return(Err(str_cat(("missing beagle_count_layers: ", rc as i64))), @open_dev) };
     let fn_pack = match(module.get_func("beagle_pack_partners")) { Ok(f) => f, Err(rc) => return(Err(str_cat(("missing beagle_pack_partners: ", rc as i64))), @open_dev) };
     let fn_rep_front = match(module.get_func("beagle_reproduce_front")) { Ok(f) => f, Err(rc) => return(Err(str_cat(("missing beagle_reproduce_front: ", rc as i64))), @open_dev) };
-    let fn_rep_layers = match(module.get_func("beagle_reproduce_layers")) { Ok(f) => f, Err(rc) => return(Err(str_cat(("missing beagle_reproduce_layers: ", rc as i64))), @open_dev) };
+    let fn_plan_layers = match(module.get_func("beagle_plan_layer_children")) { Ok(f) => f, Err(rc) => return(Err(str_cat(("missing beagle_plan_layer_children: ", rc as i64))), @open_dev) };
+    let fn_rep_worklist = match(module.get_func("beagle_reproduce_worklist")) { Ok(f) => f, Err(rc) => return(Err(str_cat(("missing beagle_reproduce_worklist: ", rc as i64))), @open_dev) };
     let fn_extract = match(module.get_func("beagle_extract_scripts")) { Ok(f) => f, Err(rc) => return(Err(str_cat(("missing beagle_extract_scripts: ", rc as i64))), @open_dev) };
     let fn_inject = match(module.get_func("beagle_inject_scripts")) { Ok(f) => f, Err(rc) => return(Err(str_cat(("missing beagle_inject_scripts: ", rc as i64))), @open_dev) };
 
@@ -1966,6 +2031,8 @@ fn open_dev(ordinal: i32, max_exps: usize, max_inputs: usize, cap_orgs: usize, c
     let d_layer_targets = match(DeviceBuf::alloc(32 * 4)) { Ok(b) => b, Err(rc) => return(Err(str_cat(("alloc d_layer_targets: ", rc as i64))), @open_dev) };
     let d_front_orgs = match(DeviceBuf::alloc(101 * 4)) { Ok(b) => b, Err(rc) => return(Err(str_cat(("alloc d_front_orgs: ", rc as i64))), @open_dev) };
     let d_front_prefix = match(DeviceBuf::alloc(102 * 4)) { Ok(b) => b, Err(rc) => return(Err(str_cat(("alloc d_front_prefix: ", rc as i64))), @open_dev) };
+    let d_work_parents = match(DeviceBuf::alloc(cap_orgs * 4)) { Ok(b) => b, Err(rc) => return(Err(str_cat(("alloc d_work_parents: ", rc as i64))), @open_dev) };
+    let d_work_cnt = match(DeviceBuf::alloc(16)) { Ok(b) => b, Err(rc) => return(Err(str_cat(("alloc d_work_cnt: ", rc as i64))), @open_dev) };
     let d_p_idxs = match(DeviceBuf::alloc(MAX_PARTNERS * 4)) { Ok(b) => b, Err(rc) => return(Err(str_cat(("alloc d_p_idxs: ", rc as i64))), @open_dev) };
     let d_p_offsets = match(DeviceBuf::alloc(MAX_PARTNERS * 4)) { Ok(b) => b, Err(rc) => return(Err(str_cat(("alloc d_p_offsets: ", rc as i64))), @open_dev) };
     let d_p_lens = match(DeviceBuf::alloc(MAX_PARTNERS * 4)) { Ok(b) => b, Err(rc) => return(Err(str_cat(("alloc d_p_lens: ", rc as i64))), @open_dev) };
@@ -1989,7 +2056,7 @@ fn open_dev(ordinal: i32, max_exps: usize, max_inputs: usize, cap_orgs: usize, c
         ordinal: ordinal, device_name: dev_name, ctx: ctx, module: module,
         fn_init: fn_init, fn_corr: fn_corr, fn_std: fn_std, fn_red1: fn_red1, fn_red2: fn_red2,
         fn_sample: fn_sample, fn_count: fn_count, fn_pack: fn_pack,
-        fn_rep_front: fn_rep_front, fn_rep_layers: fn_rep_layers,
+        fn_rep_front: fn_rep_front, fn_plan_layers: fn_plan_layers, fn_rep_worklist: fn_rep_worklist,
         fn_extract: fn_extract, fn_inject: fn_inject,
         buf_a: buf_a, buf_b: buf_b, cur: 0, count: 0, cmd_used: 0,
         cap_orgs: cap_orgs, cap_cmds: cap_cmds,
@@ -1998,6 +2065,7 @@ fn open_dev(ordinal: i32, max_exps: usize, max_inputs: usize, cap_orgs: usize, c
         d_samples: d_samples, d_front_idx: d_front_idx, d_layer_cuts: d_layer_cuts,
         d_layer_counts: d_layer_counts, d_layer_targets: d_layer_targets,
         d_front_orgs: d_front_orgs, d_front_prefix: d_front_prefix,
+        d_work_parents: d_work_parents, d_work_cnt: d_work_cnt,
         d_p_idxs: d_p_idxs, d_p_offsets: d_p_offsets, d_p_lens: d_p_lens, d_p_cmds: d_p_cmds, d_p_counter: d_p_counter,
         d_ext_lens: d_ext_lens, d_ext_cmds: d_ext_cmds,
         d_inj_offsets: d_inj_offsets, d_inj_lens: d_inj_lens, d_inj_scores: d_inj_scores, d_inj_cmds: d_inj_cmds
@@ -2008,11 +2076,11 @@ fn close_dev(dev: GpuColonyDev) {
     let GpuColonyDev {
         ordinal: _, device_name: _, ctx, module,
         fn_init: _, fn_corr: _, fn_std: _, fn_red1: _, fn_red2: _,
-        fn_sample: _, fn_count: _, fn_pack: _, fn_rep_front: _, fn_rep_layers: _, fn_extract: _, fn_inject: _,
+        fn_sample: _, fn_count: _, fn_pack: _, fn_rep_front: _, fn_plan_layers: _, fn_rep_worklist: _, fn_extract: _, fn_inject: _,
         buf_a, buf_b, cur: _, count: _, cmd_used: _, cap_orgs: _, cap_cmds: _,
         d_scores, d_counters, d_optbl, d_inputs, d_targets, d_partial, d_front_out,
         d_samples, d_front_idx, d_layer_cuts, d_layer_counts, d_layer_targets,
-        d_front_orgs, d_front_prefix, d_p_idxs, d_p_offsets, d_p_lens, d_p_cmds, d_p_counter,
+        d_front_orgs, d_front_prefix, d_work_parents, d_work_cnt, d_p_idxs, d_p_offsets, d_p_lens, d_p_cmds, d_p_counter,
         d_ext_lens, d_ext_cmds, d_inj_offsets, d_inj_lens, d_inj_scores, d_inj_cmds
     } = dev;
     let _ = ctx.set_current();
@@ -2022,6 +2090,7 @@ fn close_dev(dev: GpuColonyDev) {
     let _ = d_samples.free(); let _ = d_front_idx.free(); let _ = d_layer_cuts.free();
     let _ = d_layer_counts.free(); let _ = d_layer_targets.free();
     let _ = d_front_orgs.free(); let _ = d_front_prefix.free();
+    let _ = d_work_parents.free(); let _ = d_work_cnt.free();
     let _ = d_p_idxs.free(); let _ = d_p_offsets.free(); let _ = d_p_lens.free(); let _ = d_p_cmds.free(); let _ = d_p_counter.free();
     let _ = d_ext_lens.free(); let _ = d_ext_cmds.free();
     let _ = d_inj_offsets.free(); let _ = d_inj_lens.free(); let _ = d_inj_scores.free(); let _ = d_inj_cmds.free();
@@ -2051,11 +2120,14 @@ pub fn open_gpu_colony_pool(
     let ng = ords.len();
     let per_gpu = (max_total_orgs + ng - 1) / ng;
     // Headroom for Front 0 + layer reproduction; pruned colonies average ~45 cmds/org (dropping to ~15 after Gen 1!).
-    // Fits 5,000,000 double-buffered inside ~4.3 GB on 1x 10 GB RTX 3080, and ~2.8 GB/GPU on 2x 96 GB Blackwell!
+    // Fits 2.2M double-buffered inside ~2.07 GB (safe with desktop compositor), 5M in ~4.3 GB, and 2x 96 GB Blackwell!
     let cap_orgs = if(ng >= 2) { per_gpu + (per_gpu / 3) + 4096 }
         else if(per_gpu >= 3000000) { per_gpu + (per_gpu / 16) + 4096 }
+        else if(per_gpu >= 1500000) { per_gpu + (per_gpu / 12) + 4096 }
         else { per_gpu + (per_gpu / 8) + 4096 };
-    let cmds_per_org = if(ng == 1 and { per_gpu >= 3000000 }) { 50usize } else { 60usize };
+    let cmds_per_org = if(ng == 1 and { per_gpu >= 3000000 }) { 50usize }
+        else if(ng == 1 and { per_gpu >= 1500000 }) { 52usize }
+        else { 60usize };
     let cap_cmds = cap_orgs * cmds_per_org;
 
     let mut devs: Vec<GpuColonyDev> = Vec::with_capacity(ng);
@@ -2077,6 +2149,19 @@ pub fn open_gpu_colony_pool(
         str_cat((devs.len(), " GPUs [", names.as_str(), "] (VRAM-resident)"))
     };
     Ok(GpuColonyPool { devs: devs, summary: summary })
+}
+
+pub fn gpu_pool_update_optbl(pool: &mut GpuColonyPool, tbl: &OpTable) -> Result<(), String> {
+    let mut flat_tbl: Vec<u32> = Vec::with_capacity(396);
+    for_n(12) { b => for_n(32) { k => Vec::push(&mut flat_tbl, tbl.ops[b][k]) } };
+    for_n(12) { b => Vec::push(&mut flat_tbl, tbl.lens[b] as u32) };
+    for_n(pool.devs.len()) { g =>
+        let dev = &mut pool.devs[g];
+        match(dev.ctx.set_current()) { Ok(_) => (), Err(rc) => free_vec(&mut flat_tbl); return(Err(str_cat(("set_current optbl: ", rc as i64))), @gpu_pool_update_optbl) };
+        match(dev.d_optbl.upload_u32(&flat_tbl)) { Ok(_) => (), Err(rc) => free_vec(&mut flat_tbl); return(Err(str_cat(("upload optbl: ", rc as i64))), @gpu_pool_update_optbl) }
+    };
+    free_vec(&mut flat_tbl);
+    Ok(())
 }
 
 pub fn close_gpu_colony_pool(pool: GpuColonyPool) {
@@ -2140,15 +2225,21 @@ pub fn gpu_init_colony(pool: &mut GpuColonyPool, total_orgs: usize, seed: u64, n
     Ok(())
 }
 
-pub fn gpu_score_colony(pool: &GpuColonyPool, inputs: &Vec<f32>, targets: &Vec<f32>, n_inputs: usize, n_exps: usize, use_corr: Bool) -> Result<(), String> {
+pub fn gpu_score_colony_launch(pool: &GpuColonyPool, inputs: &Vec<f32>, targets: &Vec<f32>, n_inputs: usize, n_exps: usize, use_corr: Bool) -> Result<(), String> {
+    // Transpose `inputs` (n_exps * n_inputs) to SoA (`inputs_soa[var * n_exps + exp]`) for 100% coalesced GPU warp loads!
+    let mut inputs_soa = Vec::filled(n_inputs * n_exps, 0.0f32);
+    for_n(n_exps) { e =>
+        let base = e * n_inputs;
+        for_n(n_inputs) { v => inputs_soa[v * n_exps + e] = inputs[base + v] }
+    };
     let ng = pool.devs.len();
-    // 1. Launch on all GPUs asynchronously first so 2+ GPUs execute 100% simultaneously!
+    // 1. Launch on all GPUs asynchronously first so 2+ GPUs execute simultaneously (and CPU can overlap HOF rescoring!)
     for_n(ng) { g =>
         let dev = &pool.devs[g];
         when(dev.count > 0) {
-            match(dev.ctx.set_current()) { Ok(_) => (), Err(rc) => return(Err(str_cat(("set_current score: ", rc as i64))), @gpu_score_colony) };
-            match(dev.d_inputs.upload_f32(inputs)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("upload inputs: ", rc as i64))), @gpu_score_colony) };
-            match(dev.d_targets.upload_f32(targets)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("upload targets: ", rc as i64))), @gpu_score_colony) };
+            match(dev.ctx.set_current()) { Ok(_) => (), Err(rc) => free_vec(&mut inputs_soa); return(Err(str_cat(("set_current score: ", rc as i64))), @gpu_score_colony_launch) };
+            match(dev.d_inputs.upload_f32(&inputs_soa)) { Ok(_) => (), Err(rc) => free_vec(&mut inputs_soa); return(Err(str_cat(("upload inputs: ", rc as i64))), @gpu_score_colony_launch) };
+            match(dev.d_targets.upload_f32(targets)) { Ok(_) => (), Err(rc) => free_vec(&mut inputs_soa); return(Err(str_cat(("upload targets: ", rc as i64))), @gpu_score_colony_launch) };
             let b = active_buf(dev);
             let func = if(use_corr) { dev.fn_corr } else { dev.fn_std };
             let mut off = 0usize;
@@ -2159,20 +2250,30 @@ pub fn gpu_score_colony(pool: &GpuColonyPool, inputs: &Vec<f32>, targets: &Vec<f
                     dev.d_inputs.dptr, dev.d_targets.dptr, dev.d_scores.dptr,
                     n_inputs as u64, n_exps as u64, off as u64
                 ]);
-                match(func.launch_1d(chunk as u32, n_exps as u32, 0u32, &mut params)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("launch score: ", rc as i64))), @gpu_score_colony) };
+                match(func.launch_1d(chunk as u32, n_exps as u32, 0u32, &mut params)) { Ok(_) => (), Err(rc) => free_vec(&mut inputs_soa); return(Err(str_cat(("launch score: ", rc as i64))), @gpu_score_colony_launch) };
                 off = off + chunk
             }
         }
     };
-    // 2. Sync all GPUs
+    free_vec(&mut inputs_soa);
+    Ok(())
+}
+
+pub fn gpu_score_colony_sync(pool: &GpuColonyPool) -> Result<(), String> {
+    let ng = pool.devs.len();
     for_n(ng) { g =>
         let dev = &pool.devs[g];
         when(dev.count > 0) {
-            match(dev.ctx.set_current()) { Ok(_) => (), Err(rc) => return(Err(str_cat(("set_current sync: ", rc as i64))), @gpu_score_colony) };
-            match(dev.ctx.sync()) { Ok(_) => (), Err(rc) => return(Err(str_cat(("sync score: ", rc as i64))), @gpu_score_colony) }
+            match(dev.ctx.set_current()) { Ok(_) => (), Err(rc) => return(Err(str_cat(("set_current sync: ", rc as i64))), @gpu_score_colony_sync) };
+            match(dev.ctx.sync()) { Ok(_) => (), Err(rc) => return(Err(str_cat(("sync score: ", rc as i64))), @gpu_score_colony_sync) }
         }
     };
     Ok(())
+}
+
+pub fn gpu_score_colony(pool: &GpuColonyPool, inputs: &Vec<f32>, targets: &Vec<f32>, n_inputs: usize, n_exps: usize, use_corr: Bool) -> Result<(), String> {
+    match(gpu_score_colony_launch(pool, inputs, targets, n_inputs, n_exps, use_corr)) { Ok(_) => (), Err(e) => return(Err(e), @gpu_score_colony) };
+    gpu_score_colony_sync(pool)
 }
 
 pub fn gpu_reduce_front(pool: &GpuColonyPool, near_perf: i32) -> Result<Vec<ReduceOut>, String> {
@@ -2375,12 +2476,8 @@ pub fn gpu_prepare_partners(pool: &GpuColonyPool, per_gpu_idxs: &Vec<Vec<u32>>) 
         }
     };
     if(ng == 1) {
-        let dev = &pool.devs[0];
+        // Default CUDA stream is strictly FIFO: `gpu_reproduce` runs right after `beagle_pack_partners` with ZERO host sync!
         let np = if(per_gpu_idxs[0].len() > MAX_PARTNERS) { MAX_PARTNERS } else { per_gpu_idxs[0].len() };
-        when(dev.count > 0 and { np > 0 }) {
-            match(dev.ctx.set_current()) { Ok(_) => (), Err(rc) => return(Err(str_cat(("set_current pack sync: ", rc as i64))), @gpu_prepare_partners) };
-            match(dev.ctx.sync()) { Ok(_) => (), Err(rc) => return(Err(str_cat(("sync pack: ", rc as i64))), @gpu_prepare_partners) }
-        };
         return(Ok(np), @gpu_prepare_partners)
     };
     // Multi-GPU global partner merge (~200 KB) & broadcast
@@ -2447,15 +2544,34 @@ pub fn gpu_reproduce(
 ) -> Result<(), String> {
     let ng = pool.devs.len();
     let zeros = Vec::from_array([0u32, 0u32, 0u32, 0u32]);
-    // 1. Launch on all GPUs simultaneously
+    // 1. Launch Pass 9B-1 (`fn_plan_layers`, <0.1ms) FIRST across all GPUs so worklist count downloads immediately!
     for_n(ng) { g =>
         let dev = &pool.devs[g];
         when(dev.count > 0) {
             match(dev.ctx.set_current()) { Ok(_) => (), Err(rc) => return(Err(str_cat(("set_current rep: ", rc as i64))), @gpu_reproduce) };
             match(dev.d_counters.upload_u32(&zeros)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("up rep cnt: ", rc as i64))), @gpu_reproduce) };
+            match(dev.d_work_cnt.upload_u32(&zeros)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("up wcnt: ", rc as i64))), @gpu_reproduce) };
             when(layer_targets_f32.len() > 0) {
                 match(dev.d_layer_targets.upload_f32(layer_targets_f32)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("up ltgt: ", rc as i64))), @gpu_reproduce) }
             };
+            let src = active_buf(dev);
+            let gseed = int_wrapping_add(seed, int_wrapping_mul((g as u64) + 1u64, 11400714819323198485u64));
+            let grid_p = ((dev.count + 255) / 256) as u32;
+            let mut pp = Vec::from_array([
+                src.d_lens.dptr, dev.d_scores.dptr, dev.d_front_idx.dptr, dev.d_layer_cuts.dptr, dev.d_layer_targets.dptr,
+                dev.d_work_parents.dptr, dev.d_work_cnt.dptr,
+                int_wrapping_add(gseed, 987654321u64), dev.count as u64, nl as u64, dev.cap_orgs as u64
+            ]);
+            match(dev.fn_plan_layers.launch_1d(grid_p, 256u32, 0u32, &mut pp)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("launch plan_layers: ", rc as i64))), @gpu_reproduce) }
+        }
+    };
+    // 2. Read back compacted layer child counts (4 bytes/GPU) and launch Front 0 + Layer Worklist back-to-back!
+    let mut wcnt = Vec::from_array([0u32, 0u32, 0u32, 0u32]);
+    for_n(ng) { g =>
+        let dev = &pool.devs[g];
+        when(dev.count > 0) {
+            match(dev.ctx.set_current()) { Ok(_) => (), Err(rc) => free_vec(&mut wcnt); return(Err(str_cat(("set_current wcnt: ", rc as i64))), @gpu_reproduce) };
+            match(dev.d_work_cnt.download_u32(&mut wcnt)) { Ok(_) => (), Err(rc) => free_vec(&mut wcnt); return(Err(str_cat(("dl wcnt: ", rc as i64))), @gpu_reproduce) };
             let src = active_buf(dev);
             let dst = next_buf(dev);
             let gseed = int_wrapping_add(seed, int_wrapping_mul((g as u64) + 1u64, 11400714819323198485u64));
@@ -2464,8 +2580,8 @@ pub fn gpu_reproduce(
             let nf = dev_front_orgs[g].len();
             let ftot = dev_front_totals[g];
             when(nf > 0 and { ftot > 0u32 }) {
-                match(dev.d_front_orgs.upload_u32(&dev_front_orgs[g])) { Ok(_) => (), Err(rc) => return(Err(str_cat(("up forgs: ", rc as i64))), @gpu_reproduce) };
-                match(dev.d_front_prefix.upload_u32(&dev_front_prefixes[g])) { Ok(_) => (), Err(rc) => return(Err(str_cat(("up fpre: ", rc as i64))), @gpu_reproduce) };
+                match(dev.d_front_orgs.upload_u32(&dev_front_orgs[g])) { Ok(_) => (), Err(rc) => free_vec(&mut wcnt); return(Err(str_cat(("up forgs: ", rc as i64))), @gpu_reproduce) };
+                match(dev.d_front_prefix.upload_u32(&dev_front_prefixes[g])) { Ok(_) => (), Err(rc) => free_vec(&mut wcnt); return(Err(str_cat(("up fpre: ", rc as i64))), @gpu_reproduce) };
                 let grid_f = ((ftot + 31u32) / 32u32);
                 let mut pf = Vec::from_array([
                     dev.d_optbl.dptr, src.d_offsets.dptr, src.d_lens.dptr, src.d_cmds.dptr,
@@ -2474,22 +2590,26 @@ pub fn gpu_reproduce(
                     dst.d_offsets.dptr, dst.d_lens.dptr, dst.d_cmds.dptr, dev.d_counters.dptr,
                     gseed, nf as u64, ftot as u64, n_partners as u64, n_inputs as u64, dev.cap_orgs as u64, dev.cap_cmds as u64
                 ]);
-                match(dev.fn_rep_front.launch_1d(grid_f, 32u32, 0u32, &mut pf)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("launch rep_front: ", rc as i64))), @gpu_reproduce) }
+                match(dev.fn_rep_front.launch_1d(grid_f, 32u32, 0u32, &mut pf)) { Ok(_) => (), Err(rc) => free_vec(&mut wcnt); return(Err(str_cat(("launch rep_front: ", rc as i64))), @gpu_reproduce) }
             };
 
-            // Pass 9B: Non-Front-0 layer organisms
-            let grid_l = ((dev.count + 31) / 32) as u32;
-            let mut pl = Vec::from_array([
-                dev.d_optbl.dptr, src.d_offsets.dptr, src.d_lens.dptr, src.d_cmds.dptr, dev.d_scores.dptr,
-                dev.d_front_idx.dptr, dev.d_layer_cuts.dptr, dev.d_layer_targets.dptr,
-                dev.d_p_offsets.dptr, dev.d_p_lens.dptr, dev.d_p_cmds.dptr,
-                dst.d_offsets.dptr, dst.d_lens.dptr, dst.d_cmds.dptr, dev.d_counters.dptr,
-                int_wrapping_add(gseed, 987654321u64), dev.count as u64, nl as u64, n_partners as u64, n_inputs as u64,
-                dev.cap_orgs as u64, dev.cap_cmds as u64
-            ]);
-            match(dev.fn_rep_layers.launch_1d(grid_l, 32u32, 0u32, &mut pl)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("launch rep_layers: ", rc as i64))), @gpu_reproduce) }
+            // Pass 9B-2: Dense 1-thread-per-child layer worklist reproduction
+            let n_work = if((wcnt[0] as usize) > dev.cap_orgs) { dev.cap_orgs as u32 } else { wcnt[0] };
+            when(n_work > 0u32) {
+                let grid_w = (n_work + 31u32) / 32u32;
+                let mut pw = Vec::from_array([
+                    dev.d_optbl.dptr, src.d_offsets.dptr, src.d_lens.dptr, src.d_cmds.dptr,
+                    dev.d_work_parents.dptr,
+                    dev.d_p_offsets.dptr, dev.d_p_lens.dptr, dev.d_p_cmds.dptr,
+                    dst.d_offsets.dptr, dst.d_lens.dptr, dst.d_cmds.dptr, dev.d_counters.dptr,
+                    int_wrapping_add(gseed, 123456789u64), n_work as u64, n_partners as u64, n_inputs as u64,
+                    dev.cap_orgs as u64, dev.cap_cmds as u64
+                ]);
+                match(dev.fn_rep_worklist.launch_1d(grid_w, 32u32, 0u32, &mut pw)) { Ok(_) => (), Err(rc) => free_vec(&mut wcnt); return(Err(str_cat(("launch rep_worklist: ", rc as i64))), @gpu_reproduce) }
+            }
         }
     };
+    free_vec(&mut wcnt);
 
     // 2. Sync all GPUs, read back new `(org_count, cmd_used)` (8 bytes!), and swap double buffers!
     let mut cnt = Vec::from_array([0u32, 0u32, 0u32, 0u32]);
