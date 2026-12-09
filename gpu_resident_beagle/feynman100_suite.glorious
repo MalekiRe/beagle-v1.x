@@ -1,11 +1,13 @@
 // Pure-Glorious Feynman 100 Full Suite Runner (`feynman100`):
 //   - Faithful port of Noblis `Beagle/Utils/RunFullFeynman100Suite/Program.cs`
-//   - Reuses the exact shared Glorious v4 engine (`vm`, `genome`, `gpu`, `problems`, `tui`, `engine`)
-//   - Defaults to ALL available CUDA GPUs (`Gpu=all`) running INDEPENDENTLY (1 worker thread +
-//     dedicated 1-GPU VRAM-resident pool per GPU pulling equations from a shared work queue)
-//     for linear multi-GPU throughput with zero cross-GPU sync overhead. Pass `SharedGpu` /
-//     `--shared-gpu` to pool all GPUs onto a single equation at a time instead.
-//   - C#-faithful stop/verify semantics (`NoEarlyStop`)
+//   - Reuses the exact shared GPU-Resident Glorious engine (`vm`, `genome`, `gpu`, `problems`, `tui`, `engine`)
+//   - Multi-GPU Independent-Colony Race (default): each GPU runs its OWN persistent single-GPU VRAM-resident
+//     colony (separate RNG seed, zero cross-GPU sync) racing on the *same* trial — whichever GPU verifies
+//     128/128 first immediately stops the other GPUs and wins! Pass `SharedGpu` / `--shared-gpu` to pool
+//     all GPUs onto a single shared colony instead.
+//   - Integrated zero-flicker live multi-GPU ANSI TUI on interactive TTYs (showing each GPU's live colony
+//     metrics + leading Formula/LaTeX/HOF + overall Feynman-100 scoreboard); clean log output when piped
+//     or when `NoEscMenu` is passed.
 //   - 6-tier difficulty ladder: SuperDuperEasy (2s) -> SuperEasy (10s) -> Easy (1m) -> Medium (4m) -> Hard (10m) -> VeryHard (30m)
 //       * SuperDuperEasy, SuperEasy, Easy & Medium: require `ceil(Runs/2)` consecutive passes (5/5); first failure upgrades & resets
 //       * Hard: up to `Runs` (10) trials; stops early at 5 solves (Typical) or once >=1 solve & 5 unreachable (Best);
@@ -34,15 +36,21 @@ use std::vec::{Vec};
 use std::cuda::{CudaCtx};
 use std::thread::{Mutex, lock, share};
 use std::host::{
-    run_host, println, eprintln, args, exit,
+    run_host, print, println, eprintln, args, exit,
     make_dir, list_dir, remove_file, rename_path, read_text, write_text,
     Console, FileRead, FileWrite, FileList, FileChange, FileRename
 };
+use vm::{MAX_SCORE};
 use genome::{build_op_table};
-use gpu::{GpuColonyPool, open_gpu_colony_pool, close_gpu_colony_pool};
+use gpu::{open_gpu_colony_pool, close_gpu_colony_pool};
 use problems::{make_problem, feynman_allowed_ops};
+use tui::{
+    TermGuard, tui_enter, tui_leave, tui_poll_key, ansi_init, ansi_exit,
+    fmt_commas, fmt_hms, trunc_str, score_bar
+};
 use engine::{
     RunConfig, Notify, on_log, train_beagle_with_pool,
+    IslandTelemetry, IslandOutcome, empty_island_telemetry, train_beagle_race_island,
     fast_monotonic_ns, fast_now_ns,
     format_epoch_timestamp, format_duration_hms
 };
@@ -111,7 +119,7 @@ fn parse_gpu_list(s: &str) -> Vec<i32> {
     }
 }
 
-// Parse comma-separated numbers and inclusive ranges `a..b` or `a-b` (e.g. `1..10,44,90`).
+// Parse comma-separated numbers and inclusive ranges `a..b` (e.g. `1..10,44,90`).
 fn parse_eq_list(s: &str) -> Vec<usize> {
     let mut out: Vec<usize> = Vec::new();
     let bs = s.as_bytes();
@@ -217,8 +225,7 @@ fn prepare_app_output(dir: &str) / {FileList, FileChange} {
     let _ = make_dir(String::from(dir)); ()
 }
 
-fn generate_and_display_results(
-    out_dir: &str,
+fn build_results_text(
     problems: &Vec<usize>,
     validated: &Vec<usize>,
     ran: &Vec<usize>,
@@ -226,7 +233,7 @@ fn generate_and_display_results(
     typical_need: usize,
     start_epoch: i64,
     start_mono: i64
-) / {Console, FileWrite} {
+) -> String {
     let cur_epoch = fast_now_ns() / 1000000000;
     let took_ms = (fast_monotonic_ns() - start_mono) / 1000000;
     let mut sb = String::with_capacity(4096);
@@ -266,9 +273,27 @@ fn generate_and_display_results(
     sb.push_str(str_cat(("Started: ", format_epoch_timestamp(start_epoch, " ").as_str(), "\n")).as_str());
     sb.push_str(str_cat(("Completed: ", format_epoch_timestamp(cur_epoch, " ").as_str(), "\n")).as_str());
     sb.push_str(str_cat(("Took: ", format_duration_hms(took_ms).as_str(), "\n")).as_str());
+    sb
+}
 
-    println(str_cat(("\x1b[36m", sb.as_str(), "\x1b[0m")).as_str());
-    let _ = write_text(str_cat((out_dir, "/results.txt")).as_str(), sb.as_str()); ()
+fn write_and_maybe_display_results(
+    out_dir: &str,
+    problems: &Vec<usize>,
+    validated: &Vec<usize>,
+    ran: &Vec<usize>,
+    ran_as: &Vec<usize>,
+    typical_need: usize,
+    start_epoch: i64,
+    start_mono: i64,
+    print_stdout: Bool
+) / {Console} {
+    let sb = build_results_text(problems, validated, ran, ran_as, typical_need, start_epoch, start_mono);
+    when(print_stdout) {
+        println(str_cat(("\x1b[36m", sb.as_str(), "\x1b[0m")).as_str())
+    };
+    run_host({
+        let _ = write_text(str_cat((out_dir, "/results.txt")).as_str(), sb.as_str()); ()
+    })
 }
 
 fn tier_stop_sec(tier: usize, sde_s: usize, se_s: usize, easy_s: usize, med_s: usize, hard_s: usize, vhard_s: usize) -> usize {
@@ -278,12 +303,6 @@ fn tier_stop_sec(tier: usize, sde_s: usize, se_s: usize, easy_s: usize, med_s: u
     else if(tier == TIER_MEDIUM) { med_s }
     else if(tier == TIER_HARD) { hard_s }
     else { vhard_s }
-}
-
-fn clone_usize_vec(v: &Vec<usize>) -> Vec<usize> {
-    let mut out = Vec::with_capacity(v.len());
-    for_n(v.len()) { i => Vec::push(&mut out, v[i]) };
-    out
 }
 
 fn resolve_gpu_ordinals(gpus: &Vec<i32>) -> Result<Vec<i32>, String> {
@@ -317,544 +336,822 @@ fn format_gpu_ids(ords: &Vec<i32>) -> String {
     s
 }
 
-struct SuiteConfig {
-    eq_list: Vec<usize>,
-    easy_list: Vec<usize>,
-    med_list: Vec<usize>,
-    hard_list: Vec<usize>,
-    vhard_list: Vec<usize>,
-    runs_per_eq: usize,
-    typical_need: usize,
-    colony_override: usize,
-    reset_births: usize,
-    vm_tier: usize,
-    super_duper_easy_sec: usize,
-    super_easy_sec: usize,
-    easy_sec: usize,
-    med_sec: usize,
-    hard_sec: usize,
-    vhard_sec: usize,
-    use_corr: Bool,
-    no_early_stop: Bool,
-    interactive: Bool,
-    resume_mode: Bool,
-    multi_worker: Bool,
-    base_seed: u64,
-    start_epoch: i64,
-    start_mono: i64,
-    out_dir: String
-}
-
-fn clone_suite_cfg(c: &SuiteConfig, interactive_override: Bool, multi_worker: Bool) -> SuiteConfig {
-    SuiteConfig {
-        eq_list: clone_usize_vec(&c.eq_list),
-        easy_list: clone_usize_vec(&c.easy_list),
-        med_list: clone_usize_vec(&c.med_list),
-        hard_list: clone_usize_vec(&c.hard_list),
-        vhard_list: clone_usize_vec(&c.vhard_list),
-        runs_per_eq: c.runs_per_eq,
-        typical_need: c.typical_need,
-        colony_override: c.colony_override,
-        reset_births: c.reset_births,
-        vm_tier: c.vm_tier,
-        super_duper_easy_sec: c.super_duper_easy_sec,
-        super_easy_sec: c.super_easy_sec,
-        easy_sec: c.easy_sec,
-        med_sec: c.med_sec,
-        hard_sec: c.hard_sec,
-        vhard_sec: c.vhard_sec,
-        use_corr: c.use_corr,
-        no_early_stop: c.no_early_stop,
-        interactive: interactive_override,
-        resume_mode: c.resume_mode,
-        multi_worker: multi_worker,
-        base_seed: c.base_seed,
-        start_epoch: c.start_epoch,
-        start_mono: c.start_mono,
-        out_dir: clone(&c.out_dir)
+fn mix_island_seed(base: u64, slot: usize) -> u64 {
+    if(slot == 0) { base } else {
+        let mixed = int_and(
+            int_wrapping_add(
+                base,
+                int_wrapping_mul((slot as u64) + 1u64, 11400714819323198485u64)
+            ),
+            9223372036854775807u64
+        );
+        if(mixed == 0u64) { 7331u64 + (slot as u64) } else { mixed }
     }
 }
 
-struct SuiteShared {
-    next_pi: usize,
-    trial_seq: u64,
-    validated: Vec<usize>,
-    ran: Vec<usize>,
-    ran_as: Vec<usize>,
-    fatal_err: String
+// ---------------------------------------------------------------- Multi-GPU Same-Trial Race Coordinator
+
+struct RaceControl {
+    shutdown: Bool,
+    trial_epoch: u32,
+    active_eq: usize,
+    active_use_corr: Bool,
+    active_colony_override: usize,
+    active_stop_sec: usize,
+    active_reset_births: usize,
+    active_no_early_stop: Bool,
+    active_vm_tier: usize,
+    active_base_seed: u64,
+    active_out_dir: String,
+    workers_ready: usize,
+    workers_done: usize,
+    init_err: String,
+    gpu_names: Vec<String>,
+    outcomes: Vec<Option<IslandOutcome>>,
+    trial_err: String
 }
 
-fn is_eq_finished(
-    idx: usize,
+fn island_better(a: &IslandTelemetry, b: &IslandTelemetry) -> Bool {
+    if(a.verified != b.verified) { a.verified }
+    else if(a.best_val_pass != b.best_val_pass) { a.best_val_pass > b.best_val_pass }
+    else { a.best_score > b.best_score }
+}
+
+fn outcome_better(a: &IslandOutcome, b: &IslandOutcome) -> Bool {
+    if(a.best.verified != b.best.verified) { a.best.verified }
+    else if(a.best.verified and { b.best.verified }) { a.best.time_ms < b.best.time_ms }
+    else if(a.v_pass != b.v_pass) { a.v_pass > b.v_pass }
+    else { a.best.score > b.best.score }
+}
+
+fn render_race_dashboard(
+    eq: usize,
+    fit_name: &str,
+    tier: usize,
+    run_i: usize,
+    runs_per_eq: usize,
+    stop_sec: usize,
+    max_gen_score: i32,
+    problems: &Vec<usize>,
     validated: &Vec<usize>,
     ran: &Vec<usize>,
     ran_as: &Vec<usize>,
-    runs_per_eq: usize,
-    typical_need: usize
-) -> Bool {
-    if(ran[idx] == 0) { false } else {
-        let t_prev = ran_as[idx];
-        let finished_typical = validated[idx] >= typical_need;
-        let finished_all = ran[idx] >= runs_per_eq;
-        let finished_best_hard = (t_prev == TIER_HARD or { t_prev == TIER_VERY_HARD })
-            and { validated[idx] > 0 }
-            and { (runs_per_eq - ran[idx]) < (typical_need - validated[idx]) };
-        finished_typical or { finished_all } or { finished_best_hard }
-    }
-}
+    typical_need: usize,
+    suite_start_mono: i64,
+    trial_start_mono: i64,
+    last_banner: &str,
+    tels: &Vec<IslandTelemetry>
+) -> String {
+    let suite_s = (fast_monotonic_ns() - suite_start_mono) / 1000000000;
+    let trial_ms = (fast_monotonic_ns() - trial_start_mono) / 1000000;
+    let trial_s = trial_ms / 1000;
+    let (mut eq_ran, mut typ_cnt, mut best_cnt) = (0usize, 0usize, 0usize);
+    let (mut n_sde, mut n_se, mut n_ez, mut n_md, mut n_hd, mut n_vh) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+    for_n(problems.len()) { pi =>
+        let idx = problems[pi] - 1;
+        let v = validated[idx];
+        let r = ran[idx];
+        let t = ran_as[idx];
+        when(r > 0) { eq_ran = eq_ran + 1 };
+        when(v >= typical_need) { typ_cnt = typ_cnt + 1 };
+        when(v > 0) {
+            best_cnt = best_cnt + 1;
+            if(t == TIER_SUPER_DUPER_EASY) { n_sde = n_sde + 1 }
+            else if(t == TIER_SUPER_EASY) { n_se = n_se + 1 }
+            else if(t == TIER_EASY) { n_ez = n_ez + 1 }
+            else if(t == TIER_MEDIUM) { n_md = n_md + 1 }
+            else if(t == TIER_HARD) { n_hd = n_hd + 1 }
+            else when(t == TIER_VERY_HARD) { n_vh = n_vh + 1 }
+        }
+    };
 
-fn initial_tier_for_eq(eq: usize, cfg: &SuiteConfig) -> usize {
-    if(cfg.vhard_list.contains(&eq)) { TIER_VERY_HARD }
-    else if(cfg.hard_list.contains(&eq)) { TIER_HARD }
-    else if(cfg.med_list.contains(&eq)) { TIER_MEDIUM }
-    else if(cfg.easy_list.contains(&eq)) { TIER_EASY }
-    else if(cfg.super_duper_easy_sec > 0) { TIER_SUPER_DUPER_EASY }
-    else if(cfg.super_easy_sec > 0) { TIER_SUPER_EASY }
-    else { TIER_EASY }
-}
+    let mut leader_idx = 0usize;
+    let mut combined_births = 0usize;
+    for_n(tels.len()) { i =>
+        combined_births = combined_births + tels[i].total_births;
+        when(i > 0 and { island_better(&tels[i], &tels[leader_idx]) }) { leader_idx = i }
+    };
+    let comb_bps = if(trial_ms > 0) { ((combined_births as i64) * 1000) / trial_ms } else { 0i64 };
+    let cb_m = comb_bps / 1000000;
+    let cb_d = (comb_bps % 1000000) / 100000;
 
-fn claim_next_equation(
-    shared_mtx: &Mutex<SuiteShared>,
-    cfg: &SuiteConfig,
-    gpu_label: &str
-) -> Option<(usize, usize, usize)> / {Console} {
-    lock(shared_mtx, fn(st: &mut SuiteShared) -> Option<(usize, usize, usize)> / {Console} {
-        let mut claimed: Option<(usize, usize, usize)> = None;
-        while({ claimed.is_none() and { st.next_pi < cfg.eq_list.len() } }) {
-            let eq = cfg.eq_list[st.next_pi];
-            st.next_pi = st.next_pi + 1;
-            let idx = eq - 1;
-            let mut running_as = initial_tier_for_eq(eq, cfg);
-            let mut run_i = 1usize;
-            let mut eq_done = false;
-            when(cfg.resume_mode and { st.ran[idx] > 0 }) {
-                if(is_eq_finished(idx, &st.validated, &st.ran, &st.ran_as, cfg.runs_per_eq, cfg.typical_need)) {
-                    eq_done = true
-                } else when(st.ran_as[idx] != TIER_NONE) {
-                    running_as = st.ran_as[idx];
-                    run_i = st.ran[idx] + 1;
-                    if(cfg.multi_worker) {
-                        println(str_cat((
-                            ("[GPU ", gpu_label, "] Resuming Eq", eq, " at ", tier_name(running_as)),
-                            (" run ", run_i, "/", cfg.runs_per_eq, " (prior ", st.validated[idx], "/", st.ran[idx], ")")
-                        )).as_str())
-                    } else {
-                        println(str_cat(("Resuming Eq", eq, " at ", tier_name(running_as), " run ", run_i, "/", cfg.runs_per_eq, " (prior ", st.validated[idx], "/", st.ran[idx], ")")).as_str())
-                    }
-                }
-            };
-            when(not(eq_done)) {
-                claimed = Some((eq, running_as, run_i))
-            }
-        };
-        claimed
-    })
-}
+    let mut out = String::with_capacity(4096);
+    out.push_str("\x1b[H");
+    out.push_str("\x1b[1;36m================================================================================\x1b[0m\x1b[K\n");
+    out.push_str(str_cat((
+        ("\x1b[1;36m  Glorious GPU-Resident BEAGLE\x1b[0m  |  \x1b[1;37mEq", eq, "\x1b[0m-", fit_name),
+        ("  |  \x1b[1;33m", tier_name(tier), "\x1b[0m run ", run_i, "/", runs_per_eq, " (", stop_sec, "s)\x1b[K\n")
+    )).as_str());
+    out.push_str(str_cat((
+        ("  Suite: Typical \x1b[1;32m", typ_cnt, "/", eq_ran, "\x1b[0m  Best \x1b[1;36m", best_cnt, "/", eq_ran, "\x1b[0m"),
+        ("  |  ", tels.len(), " GPU ", if(tels.len() == 1) { "colony" } else { "colonies racing" }, "  |  Suite ", fmt_hms(suite_s).as_str(), "\x1b[K\n")
+    )).as_str());
+    out.push_str(str_cat((
+        ("  Tiers: SDE=", n_sde, " SE=", n_se, " Ez=", n_ez, " Md=", n_md),
+        (" Hd=", n_hd, " VH=", n_vh, "  |  Trial \x1b[1;37m", fmt_hms(trial_s).as_str(), "\x1b[0m  Total ", cb_m, ".", cb_d, "M/s\x1b[K\n")
+    )).as_str());
+    out.push_str("\x1b[1;36m================================================================================\x1b[0m\x1b[K\n");
 
-fn run_equation_on_pool(
-    eq: usize,
-    running_as_init: usize,
-    run_i_init: usize,
-    gpu_label: &str,
-    worker_gpus: &Vec<i32>,
-    cfg: &SuiteConfig,
-    pool: &mut GpuColonyPool,
-    shared_mtx: &Mutex<SuiteShared>
-) / {Console} {
-    let idx = eq - 1;
-    let mut running_as = running_as_init;
-    let mut run_i = run_i_init;
-    let mut eq_done = false;
+    for_n(tels.len()) { i =>
+        let t = &tels[i];
+        let el_ms = if(t.elapsed_ms > 0) { t.elapsed_ms } else { trial_ms };
+        let bps = if(el_ms > 0) { ((t.total_births as i64) * 1000) / el_ms } else { 0i64 };
+        let bm = bps / 1000000;
+        let bd = (bps % 1000000) / 100000;
+        let sc_color = if(t.verified or { t.best_score >= max_gen_score } or { t.best_val_pass >= 128 }) { "\x1b[1;32m" }
+            else if(max_gen_score - t.best_score <= 1000i32) { "\x1b[1;33m" }
+            else { "\x1b[1;37m" };
+        let sc_disp = if(t.best_score < 0i32) { String::from("0") } else { fmt_commas(t.best_score as usize) };
+        let bar = score_bar(t.best_score, max_gen_score, 26);
+        let mark = if(t.verified) { " \x1b[1;32m[VERIFIED]\x1b[0m" } else if(i == leader_idx and { tels.len() > 1 }) { " \x1b[1;36m*\x1b[0m" } else { "" };
+        out.push_str(str_cat((
+            ("  \x1b[1;36m[GPU ", t.gpu_ordinal as i64, "]\x1b[0m ", trunc_str(t.gpu_name.as_str(), 22).as_str(), " | Gen \x1b[1;37m", fmt_commas(t.gen).as_str(), "\x1b[0m (r", t.resets, ")"),
+            (" | ", t.score_ms, "/", t.evo_ms, "ms | ", bm, ".", bd, "M/s", mark, "\x1b[K\n")
+        )).as_str());
+        out.push_str(str_cat((
+            ("          Best: ", sc_color, sc_disp.as_str(), "\x1b[0m / ", fmt_commas(max_gen_score as usize).as_str(), " ", sc_color, bar.as_str(), "\x1b[0m"),
+            ("  Val \x1b[1;33m", t.best_val_pass, "/128\x1b[0m  col ", fmt_commas(t.col_count).as_str(), "\x1b[K\n")
+        )).as_str())
+    };
 
-    while({ not(eq_done) and { run_i <= cfg.runs_per_eq } }) {
-        let stop_s = tier_stop_sec(running_as, cfg.super_duper_easy_sec, cfg.super_easy_sec, cfg.easy_sec, cfg.med_sec, cfg.hard_sec, cfg.vhard_sec);
-        let run_seed = lock(shared_mtx, fn(st: &mut SuiteShared) -> u64 {
-            st.trial_seq = st.trial_seq + 1u64;
-            let trial_seed = int_and(
-                int_wrapping_add(
-                    cfg.base_seed,
-                    int_wrapping_mul(st.trial_seq, 6364136223846793005u64)
-                ),
-                9223372036854775807u64
-            );
-            if(trial_seed == 0u64) { 1337u64 } else { trial_seed }
-        });
+    when(tels.len() > 0) {
+        let ld = &tels[leader_idx];
+        out.push_str("\x1b[2m--------------------------------------------------------------------------------\x1b[0m\x1b[K\n");
+        out.push_str(str_cat((
+            ("  Leader: \x1b[1;37mGPU ", ld.gpu_ordinal as i64, "\x1b[0m  |  Recalc: x", ld.best_rc, "  Len: ", ld.best_len),
+            ("  Births: ", fmt_commas(combined_births).as_str(), "  |  Eq", eq, " so far: ", validated[eq - 1], "/", ran[eq - 1], "\x1b[K\n")
+        )).as_str());
+        out.push_str(str_cat(("  \x1b[1;33mFormula:\x1b[0m ", trunc_str(ld.best_inline.as_str(), 68).as_str(), "\x1b[K\n")).as_str());
+        out.push_str(str_cat(("  \x1b[36mLaTeX:  \x1b[0m ", trunc_str(ld.best_latex.as_str(), 68).as_str(), "\x1b[K\n")).as_str());
+        out.push_str("\x1b[K\n");
+        out.push_str("  \x1b[1;37mHall of Fame (Leader Top 5):\x1b[0m\x1b[K\n");
+        for_n(ld.hof_lines.len()) { hi =>
+            out.push_str(str_cat(("    ", trunc_str(ld.hof_lines[hi].as_str(), 74).as_str(), "\x1b[K\n")).as_str())
+        }
+    };
 
-        if(cfg.multi_worker) {
-            println(str_cat((
-                ("\n\x1b[32mbeagle RunFeynman=", eq, " StopAfterSec=", stop_s),
-                (" [", tier_name(running_as), " run ", run_i, "/", cfg.runs_per_eq, ", gpu=", gpu_label, ", seed=", run_seed as i64, "]\x1b[0m\n")
-            )).as_str())
-        } else {
-            println(str_cat((
-                "\n\x1b[32mbeagle RunFeynman=", eq, " StopAfterSec=", stop_s,
-                " [", tier_name(running_as), " run ", run_i, "/", cfg.runs_per_eq, ", seed=", run_seed as i64, "]\x1b[0m\n"
-            )).as_str())
-        };
-
-        let spec = make_problem(eq, cfg.colony_override, cfg.use_corr);
-        let run_cfg = RunConfig {
-            stop_after_births: 0,
-            stop_after_sec: stop_s,
-            max_generations: 1000000,
-            reset_after_births: cfg.reset_births,
-            log_every_sec: 15,
-            seed: run_seed,
-            gpus: clone(worker_gpus),
-            interactive: cfg.interactive,
-            quiet: false,
-            no_early_stop: cfg.no_early_stop,
-            log_dir: clone(&cfg.out_dir),
-            vm_tier: cfg.vm_tier
-        };
-        // Scope `run_host` per trial so its fiber unwinds after every trial (O(1) stack across the whole suite).
-        let (next_tier, next_run, next_done) = run_host({
-            let res = handle { train_beagle_with_pool(&spec, &run_cfg, pool) }() {
-                r => r,
-                on_log(msg) =>
-                    if(cfg.multi_worker and { not(msg.as_str().starts_with("LaTeX: ")) }) {
-                        println(str_cat((msg.as_str(), " | gpu=", gpu_label, " Eq", eq)).as_str())
-                    } else {
-                        println(msg.as_str())
-                    }
-            };
-
-            match(res) {
-                Err(e) =>
-                    if(cfg.multi_worker) {
-                        eprintln(str_cat(("[GPU ", gpu_label, "] Beagle error while executing equation ", eq, ": ", e.as_str(), ". Retrying...")).as_str())
-                    } else {
-                        eprintln(str_cat(("Beagle error while executing equation ", eq, ": ", e.as_str(), ". Retrying...")).as_str())
-                    };
-                    (running_as, run_i, eq_done),
-                Ok(best) =>
-                    let verified = best.verified;
-                    let cur_tier = running_as;
-                    let cur_run = run_i;
-                    lock(shared_mtx, fn(st: &mut SuiteShared) -> (usize, usize, Bool) / {Console, FileWrite} {
-                        let mut n_tier = cur_tier;
-                        let mut n_run = cur_run;
-                        let mut n_done = false;
-                        st.ran[idx] = st.ran[idx] + 1;
-                        if(verified) {
-                            st.ran_as[idx] = cur_tier;
-                            st.validated[idx] = st.validated[idx] + 1;
-                            if(st.validated[idx] >= cfg.typical_need) {
-                                generate_and_display_results(cfg.out_dir.as_str(), &cfg.eq_list, &st.validated, &st.ran, &st.ran_as, cfg.typical_need, cfg.start_epoch, cfg.start_mono);
-                                println(str_cat(("Typical is achieved for Eq", eq, " (", st.validated[idx], "/", st.ran[idx], "), skipping the remaining runs...")).as_str());
-                                n_done = true
-                            } else if((cur_tier == TIER_HARD or { cur_tier == TIER_VERY_HARD })
-                                and { st.validated[idx] > 0 }
-                                and { (cfg.runs_per_eq - st.ran[idx]) < (cfg.typical_need - st.validated[idx]) }) {
-                                st.ran_as[idx] = cur_tier;
-                                generate_and_display_results(cfg.out_dir.as_str(), &cfg.eq_list, &st.validated, &st.ran, &st.ran_as, cfg.typical_need, cfg.start_epoch, cfg.start_mono);
-                                println(str_cat(("Best is achieved for Eq", eq, ", typical out of reach (", st.validated[idx], "/", st.ran[idx], "), skipping the remaining runs...")).as_str());
-                                n_done = true
-                            } else {
-                                generate_and_display_results(cfg.out_dir.as_str(), &cfg.eq_list, &st.validated, &st.ran, &st.ran_as, cfg.typical_need, cfg.start_epoch, cfg.start_mono);
-                                n_run = cur_run + 1
-                            }
-                        } else {
-                            // Unsolved (`exitCode == 1` in C#)
-                            if(cur_tier == TIER_SUPER_DUPER_EASY) {
-                                n_tier = if(cfg.super_easy_sec > 0) { TIER_SUPER_EASY } else { TIER_EASY };
-                                st.ran[idx] = 0; st.validated[idx] = 0;
-                                st.ran_as[idx] = n_tier;
-                                generate_and_display_results(cfg.out_dir.as_str(), &cfg.eq_list, &st.validated, &st.ran, &st.ran_as, cfg.typical_need, cfg.start_epoch, cfg.start_mono);
-                                n_run = 1
-                            } else if(cur_tier == TIER_SUPER_EASY) {
-                                n_tier = TIER_EASY;
-                                st.ran[idx] = 0; st.validated[idx] = 0;
-                                st.ran_as[idx] = n_tier;
-                                generate_and_display_results(cfg.out_dir.as_str(), &cfg.eq_list, &st.validated, &st.ran, &st.ran_as, cfg.typical_need, cfg.start_epoch, cfg.start_mono);
-                                n_run = 1
-                            } else if(cur_tier == TIER_EASY) {
-                                n_tier = TIER_MEDIUM;
-                                st.ran[idx] = 0; st.validated[idx] = 0;
-                                st.ran_as[idx] = n_tier;
-                                generate_and_display_results(cfg.out_dir.as_str(), &cfg.eq_list, &st.validated, &st.ran, &st.ran_as, cfg.typical_need, cfg.start_epoch, cfg.start_mono);
-                                n_run = 1
-                            } else if(cur_tier == TIER_MEDIUM) {
-                                n_tier = TIER_HARD;
-                                st.ran[idx] = 0; st.validated[idx] = 0;
-                                st.ran_as[idx] = n_tier;
-                                generate_and_display_results(cfg.out_dir.as_str(), &cfg.eq_list, &st.validated, &st.ran, &st.ran_as, cfg.typical_need, cfg.start_epoch, cfg.start_mono);
-                                n_run = 1
-                            } else if(cur_tier == TIER_HARD) {
-                                if(st.validated[idx] > 0 and { (cfg.runs_per_eq - st.ran[idx]) < (cfg.typical_need - st.validated[idx]) }) {
-                                    st.ran_as[idx] = cur_tier;
-                                    generate_and_display_results(cfg.out_dir.as_str(), &cfg.eq_list, &st.validated, &st.ran, &st.ran_as, cfg.typical_need, cfg.start_epoch, cfg.start_mono);
-                                    println(str_cat(("Best is achieved for Eq", eq, ", typical out of reach (", st.validated[idx], "/", st.ran[idx], "), skipping the remaining runs...")).as_str());
-                                    n_done = true
-                                } else if(cur_run == cfg.runs_per_eq) {
-                                    n_tier = TIER_VERY_HARD;
-                                    st.ran[idx] = 0; st.validated[idx] = 0;
-                                    st.ran_as[idx] = n_tier;
-                                    generate_and_display_results(cfg.out_dir.as_str(), &cfg.eq_list, &st.validated, &st.ran, &st.ran_as, cfg.typical_need, cfg.start_epoch, cfg.start_mono);
-                                    n_run = 1
-                                } else {
-                                    st.ran_as[idx] = cur_tier;
-                                    generate_and_display_results(cfg.out_dir.as_str(), &cfg.eq_list, &st.validated, &st.ran, &st.ran_as, cfg.typical_need, cfg.start_epoch, cfg.start_mono);
-                                    n_run = cur_run + 1
-                                }
-                            } else {
-                                // VeryHard
-                                if(st.validated[idx] > 0 and { (cfg.runs_per_eq - st.ran[idx]) < (cfg.typical_need - st.validated[idx]) }) {
-                                    st.ran_as[idx] = cur_tier;
-                                    generate_and_display_results(cfg.out_dir.as_str(), &cfg.eq_list, &st.validated, &st.ran, &st.ran_as, cfg.typical_need, cfg.start_epoch, cfg.start_mono);
-                                    println(str_cat(("Best is achieved for Eq", eq, ", typical out of reach (", st.validated[idx], "/", st.ran[idx], "), skipping the remaining runs...")).as_str());
-                                    n_done = true
-                                } else {
-                                    st.ran_as[idx] = cur_tier;
-                                    generate_and_display_results(cfg.out_dir.as_str(), &cfg.eq_list, &st.validated, &st.ran, &st.ran_as, cfg.typical_need, cfg.start_epoch, cfg.start_mono);
-                                    n_run = cur_run + 1
-                                }
-                            }
-                        };
-                        (n_tier, n_run, n_done)
-                    })
-            }
-        });
-        running_as = next_tier;
-        run_i = next_run;
-        eq_done = next_done
-    }
+    when(not(last_banner.is_empty())) {
+        out.push_str("\x1b[K\n");
+        out.push_str(str_cat(("  \x1b[2mLast:\x1b[0m ", trunc_str(last_banner, 72).as_str(), "\x1b[K\n")).as_str())
+    };
+    out.push_str("\x1b[K\n");
+    out.push_str("\x1b[2m  [Q] Stop Current Trial & Verify  |  [Ctrl+C] Exit Suite\x1b[0m\x1b[K\n\x1b[J");
+    out
 }
 
 fn main() {
-    run_host({
-        let a = match(args()) { Ok(v) => v, Err(_) => Vec::new() };
-        let mut eq_list: Vec<usize> = Vec::new();
-        let mut easy_list: Vec<usize> = Vec::new();
-        let mut med_list: Vec<usize> = Vec::new();
-        let mut hard_list: Vec<usize> = Vec::new();
-        let mut vhard_list: Vec<usize> = Vec::new();
-        let mut gpus: Vec<i32> = Vec::from_array([-1i32]); // default: all available CUDA GPUs
-        let (mut runs_per_eq, mut colony_override, mut reset_births, mut vm_tier) = (10usize, 0usize, 600000000usize, 0usize);
-        let (mut super_duper_easy_sec, mut super_easy_sec, mut easy_sec, mut med_sec, mut hard_sec, mut vhard_sec) = (2usize, 10usize, 60usize, 240usize, 600usize, 1800usize);
-        let (mut use_corr, mut no_early_stop, mut no_esc_menu, mut force_tui, mut resume_mode, mut shared_gpu) = (true, true, false, false, false, false);
-        let mut base_seed = 0u64;
-        let mut out_dir = String::from("AppOutput");
+    let a = run_host({ match(args()) { Ok(v) => v, Err(_) => Vec::new() } });
+    let mut eq_list: Vec<usize> = Vec::new();
+    let mut easy_list: Vec<usize> = Vec::new();
+    let mut med_list: Vec<usize> = Vec::new();
+    let mut hard_list: Vec<usize> = Vec::new();
+    let mut vhard_list: Vec<usize> = Vec::new();
+    let mut gpus: Vec<i32> = Vec::from_array([-1i32]); // default: all available CUDA GPUs
+    let (mut runs_per_eq, mut colony_override, mut reset_births, mut vm_tier) = (10usize, 0usize, 600000000usize, 0usize);
+    let (mut super_duper_easy_sec, mut super_easy_sec, mut easy_sec, mut med_sec, mut hard_sec, mut vhard_sec) = (2usize, 10usize, 60usize, 240usize, 600usize, 1800usize);
+    let (mut use_corr, mut no_early_stop, mut no_esc_menu, mut force_tui, mut resume_mode, mut shared_gpu) = (true, false, false, false, false, false);
+    let mut base_seed = 0u64;
+    let mut out_dir = String::from("AppOutput");
 
-        for_range(1, a.len()) { i =>
-            let raw = a[i].as_str();
-            let lo_s = ascii_lower(raw);
-            let s = lo_s.as_str();
-            if(s == "noescmenu" or { s == "--no-tui" } or { s == "notui" }) { no_esc_menu = true }
-            else if(s == "tui" or { s == "--tui" }) { force_tui = true }
-            else if(s == "earlystop" or { s == "--early-stop" }) { no_early_stop = false }
-            else if(s == "noearlystop" or { s == "--no-early-stop" }) { no_early_stop = true }
-            else if(s == "nosuperdupereasy" or { s == "--no-super-duper-easy" }) { super_duper_easy_sec = 0 }
-            else if(s == "nosupereasy" or { s == "--no-super-easy" }) { super_easy_sec = 0 }
-            else if(s == "resume" or { s == "--resume" }) { resume_mode = true }
-            else if(s == "sharedgpu" or { s == "--shared-gpu" }) { shared_gpu = true }
-            else if(s == "independentgpu" or { s == "--independent-gpu" }) { shared_gpu = false }
-            else if(s == "stdfit") { use_corr = false }
-            else if(s.starts_with("eq=")) { eq_list = parse_eq_list(raw.slice(3, raw.len())) }
-            else if(s.starts_with("eqs=")) { eq_list = parse_eq_list(raw.slice(4, raw.len())) }
-            else if(s.starts_with("easy=")) { easy_list = parse_eq_list(raw.slice(5, raw.len())) }
-            else if(s.starts_with("medium=")) { med_list = parse_eq_list(raw.slice(7, raw.len())) }
-            else if(s.starts_with("hard=")) { hard_list = parse_eq_list(raw.slice(5, raw.len())) }
-            else if(s.starts_with("veryhard=")) { vhard_list = parse_eq_list(raw.slice(9, raw.len())) }
-            else if(s.starts_with("runs=")) { runs_per_eq = parse_usize_clean(raw.slice(5, raw.len()), 10) }
-            else if(s.starts_with("superdupereasysec=")) { super_duper_easy_sec = parse_usize_clean(raw.slice(18, raw.len()), 2) }
-            else if(s.starts_with("supereasysec=")) { super_easy_sec = parse_usize_clean(raw.slice(13, raw.len()), 10) }
-            else if(s.starts_with("easymin=")) { easy_sec = parse_usize_clean(raw.slice(8, raw.len()), 1) * 60 }
-            else if(s.starts_with("mediummin=")) { med_sec = parse_usize_clean(raw.slice(10, raw.len()), 4) * 60 }
-            else if(s.starts_with("hardmin=")) { hard_sec = parse_usize_clean(raw.slice(8, raw.len()), 10) * 60 }
-            else if(s.starts_with("veryhardmin=")) { vhard_sec = parse_usize_clean(raw.slice(12, raw.len()), 30) * 60 }
-            else if(s.starts_with("easysec=")) { easy_sec = parse_usize_clean(raw.slice(8, raw.len()), 60) }
-            else if(s.starts_with("mediumsec=")) { med_sec = parse_usize_clean(raw.slice(10, raw.len()), 240) }
-            else if(s.starts_with("hardsec=")) { hard_sec = parse_usize_clean(raw.slice(8, raw.len()), 600) }
-            else if(s.starts_with("veryhardsec=")) { vhard_sec = parse_usize_clean(raw.slice(12, raw.len()), 1800) }
-            else if(s.starts_with("colonysize=")) { colony_override = parse_usize_clean(raw.slice(11, raw.len()), 0) }
-            else if(s.starts_with("resetafterbirths=")) { reset_births = parse_usize_clean(raw.slice(17, raw.len()), 600000000) }
-            else if(s.starts_with("gpu=")) { gpus = parse_gpu_list(raw.slice(4, raw.len())) }
-            else if(s.starts_with("gpus=")) { gpus = parse_gpu_list(raw.slice(5, raw.len())) }
-            else if(s.starts_with("--gpu=")) { gpus = parse_gpu_list(raw.slice(6, raw.len())) }
-            else if(s.starts_with("--gpus=")) { gpus = parse_gpu_list(raw.slice(7, raw.len())) }
-            else if(s.starts_with("outdir=")) { out_dir = String::from(raw.slice(7, raw.len())) }
-            else if(s.starts_with("vmtier=")) { vm_tier = parse_usize_clean(raw.slice(7, raw.len()), 0) }
-            else if(s.starts_with("--vm-tier=")) { vm_tier = parse_usize_clean(raw.slice(10, raw.len()), 0) }
-            else when(s.starts_with("seed=")) { base_seed = parse_usize_clean(raw.slice(5, raw.len()), 0) as u64 }
-        };
+    for_range(1, a.len()) { i =>
+        let raw = a[i].as_str();
+        let lo_s = ascii_lower(raw);
+        let s = lo_s.as_str();
+        if(s == "noescmenu" or { s == "--no-tui" } or { s == "notui" }) { no_esc_menu = true }
+        else if(s == "tui" or { s == "--tui" }) { force_tui = true }
+        else if(s == "earlystop" or { s == "--early-stop" }) { no_early_stop = false }
+        else if(s == "noearlystop" or { s == "--no-early-stop" }) { no_early_stop = true }
+        else if(s == "nosuperdupereasy" or { s == "--no-super-duper-easy" }) { super_duper_easy_sec = 0 }
+        else if(s == "nosupereasy" or { s == "--no-super-easy" }) { super_easy_sec = 0 }
+        else if(s == "resume" or { s == "--resume" }) { resume_mode = true }
+        else if(s == "sharedgpu" or { s == "--shared-gpu" }) { shared_gpu = true }
+        else if(s == "independentgpu" or { s == "--independent-gpu" }) { shared_gpu = false }
+        else if(s == "stdfit") { use_corr = false }
+        else if(s.starts_with("eq=")) { eq_list = parse_eq_list(raw.slice(3, raw.len())) }
+        else if(s.starts_with("eqs=")) { eq_list = parse_eq_list(raw.slice(4, raw.len())) }
+        else if(s.starts_with("easy=")) { easy_list = parse_eq_list(raw.slice(5, raw.len())) }
+        else if(s.starts_with("medium=")) { med_list = parse_eq_list(raw.slice(7, raw.len())) }
+        else if(s.starts_with("hard=")) { hard_list = parse_eq_list(raw.slice(5, raw.len())) }
+        else if(s.starts_with("veryhard=")) { vhard_list = parse_eq_list(raw.slice(9, raw.len())) }
+        else if(s.starts_with("runs=")) { runs_per_eq = parse_usize_clean(raw.slice(5, raw.len()), 10) }
+        else if(s.starts_with("superdupereasysec=")) { super_duper_easy_sec = parse_usize_clean(raw.slice(18, raw.len()), 2) }
+        else if(s.starts_with("supereasysec=")) { super_easy_sec = parse_usize_clean(raw.slice(13, raw.len()), 10) }
+        else if(s.starts_with("easymin=")) { easy_sec = parse_usize_clean(raw.slice(8, raw.len()), 1) * 60 }
+        else if(s.starts_with("mediummin=")) { med_sec = parse_usize_clean(raw.slice(10, raw.len()), 4) * 60 }
+        else if(s.starts_with("hardmin=")) { hard_sec = parse_usize_clean(raw.slice(8, raw.len()), 10) * 60 }
+        else if(s.starts_with("veryhardmin=")) { vhard_sec = parse_usize_clean(raw.slice(12, raw.len()), 30) * 60 }
+        else if(s.starts_with("easysec=")) { easy_sec = parse_usize_clean(raw.slice(8, raw.len()), 60) }
+        else if(s.starts_with("mediumsec=")) { med_sec = parse_usize_clean(raw.slice(10, raw.len()), 240) }
+        else if(s.starts_with("hardsec=")) { hard_sec = parse_usize_clean(raw.slice(8, raw.len()), 600) }
+        else if(s.starts_with("veryhardsec=")) { vhard_sec = parse_usize_clean(raw.slice(12, raw.len()), 1800) }
+        else if(s.starts_with("colonysize=")) { colony_override = parse_usize_clean(raw.slice(11, raw.len()), 0) }
+        else if(s.starts_with("resetafterbirths=")) { reset_births = parse_usize_clean(raw.slice(17, raw.len()), 600000000) }
+        else if(s.starts_with("gpu=")) { gpus = parse_gpu_list(raw.slice(4, raw.len())) }
+        else if(s.starts_with("gpus=")) { gpus = parse_gpu_list(raw.slice(5, raw.len())) }
+        else if(s.starts_with("--gpu=")) { gpus = parse_gpu_list(raw.slice(6, raw.len())) }
+        else if(s.starts_with("--gpus=")) { gpus = parse_gpu_list(raw.slice(7, raw.len())) }
+        else if(s.starts_with("outdir=")) { out_dir = String::from(raw.slice(7, raw.len())) }
+        else if(s.starts_with("vmtier=")) { vm_tier = parse_usize_clean(raw.slice(7, raw.len()), 0) }
+        else if(s.starts_with("--vm-tier=")) { vm_tier = parse_usize_clean(raw.slice(10, raw.len()), 0) }
+        else when(s.starts_with("seed=")) { base_seed = parse_usize_clean(raw.slice(5, raw.len()), 0) as u64 }
+    };
 
-        when(eq_list.len() == 0) {
-            let mut e = 1usize;
-            while({ e <= 100 }) { Vec::push(&mut eq_list, e); e = e + 1 }
-        };
-        when(runs_per_eq == 0) { runs_per_eq = 1 };
-        let typical_need = (runs_per_eq + 1) / 2; // ceil(NumberOfRunsPerEq / 2)
+    when(eq_list.len() == 0) {
+        let mut e = 1usize;
+        while({ e <= 100 }) { Vec::push(&mut eq_list, e); e = e + 1 }
+    };
+    when(runs_per_eq == 0) { runs_per_eq = 1 };
+    let typical_need = (runs_per_eq + 1) / 2;
 
-        let start_epoch = fast_now_ns() / 1000000000;
-        let mut start_mono = fast_monotonic_ns();
-        when(base_seed == 0u64) { base_seed = (start_epoch as u64) };
+    let start_epoch = fast_now_ns() / 1000000000;
+    let mut start_mono = fast_monotonic_ns();
+    when(base_seed == 0u64) { base_seed = (start_epoch as u64) };
 
-        let mut validated = Vec::filled(100, 0usize);
-        let mut ran = Vec::filled(100, 0usize);
-        let mut ran_as = Vec::filled(100, TIER_NONE);
-        if(resume_mode) {
+    let mut validated = Vec::filled(100, 0usize);
+    let mut ran = Vec::filled(100, 0usize);
+    let mut ran_as = Vec::filled(100, TIER_NONE);
+    if(resume_mode) {
+        let prior_ms = run_host({
             let _ = make_dir(clone(&out_dir));
-            let prior_ms = load_resume_state(out_dir.as_str(), &mut validated, &mut ran, &mut ran_as);
-            start_mono = start_mono - prior_ms * 1000000i64
-        } else {
-            prepare_app_output(out_dir.as_str())
-        };
+            load_resume_state(out_dir.as_str(), &mut validated, &mut ran, &mut ran_as)
+        });
+        start_mono = start_mono - prior_ms * 1000000i64
+    } else {
+        run_host({ prepare_app_output(out_dir.as_str()) })
+    };
 
-        let mut pending_eqs = 0usize;
-        for_n(eq_list.len()) { pi =>
-            let idx = eq_list[pi] - 1;
-            let done_prev = resume_mode and { is_eq_finished(idx, &validated, &ran, &ran_as, runs_per_eq, typical_need) };
-            when(not(done_prev)) { pending_eqs = pending_eqs + 1 }
-        };
+    let gpu_ids = match(resolve_gpu_ordinals(&gpus)) {
+        Ok(v) => v,
+        Err(e) => run_host({ eprintln(str_cat(("Failed to detect CUDA GPUs: ", e.as_str())).as_str()); exit(1i32) })
+    };
+    let n_gpus = gpu_ids.len();
+    let init_col = if(colony_override > 0) { colony_override } else { 5000000usize };
+    let max_col = if(init_col > 300000usize) { init_col } else { 300000usize };
+    let interactive = force_tui or { not(no_esc_menu) };
+    let fit_name = if(use_corr) { "CorrelationFitFunc" } else { "StdFitFunc" };
 
-        let gpu_ids = match(resolve_gpu_ordinals(&gpus)) {
-            Ok(v) => v,
-            Err(e) => eprintln(str_cat(("Failed to detect CUDA GPUs: ", e.as_str())).as_str()); exit(1i32)
+    // Shared-pool opt-out path (`SharedGpu` / `--shared-gpu` on multi-GPU)
+    if(shared_gpu and { n_gpus >= 2 }) {
+        let feynman_ops = feynman_allowed_ops();
+        let base_tbl = build_op_table(&feynman_ops, 1);
+        let mut pool = match(open_gpu_colony_pool(&gpu_ids, 512, 16, max_col, &base_tbl)) {
+            Ok(p) => p,
+            Err(e) => run_host({ eprintln(str_cat(("Failed to initialize GPU pool: ", e.as_str())).as_str()); exit(1i32) })
         };
-        let independent_multi = (not(shared_gpu)) and { gpu_ids.len() >= 2 } and { pending_eqs >= 2 };
-        let n_workers = if(independent_multi) {
-            if(gpu_ids.len() < pending_eqs) { gpu_ids.len() } else { pending_eqs }
-        } else {
-            1usize
-        };
-
-        let init_col = if(colony_override > 0) { colony_override } else { 5000000usize };
-        let max_col = if(init_col > 300000usize) { init_col } else { 300000usize };
-        let interactive = (not(independent_multi)) and { force_tui or { not(no_esc_menu) } };
-
-        let gpu_ids_str = format_gpu_ids(&gpu_ids);
-        let mode_desc = if(independent_multi) {
-            str_cat((", mode=independent (", n_workers, " GPUs: ", gpu_ids_str.as_str(), ")"))
-        } else if(gpu_ids.len() >= 2 and { shared_gpu }) {
-            str_cat((", mode=shared-pool (", gpu_ids.len(), " GPUs: ", gpu_ids_str.as_str(), ")"))
-        } else {
-            str_cat((", mode=single-gpu (gpu=", gpu_ids[0] as i64, ")"))
-        };
-
         println(str_cat((
             ("\x1b[1;36mGlorious GPU-Resident BEAGLE — Full Feynman 100 Suite\x1b[0m (", eq_list.len(), " eqs, ", runs_per_eq, " max runs/eq, Typical=", typical_need),
-            (", SuperDuperEasy=", super_duper_easy_sec, "s / SuperEasy=", super_easy_sec, "s / Easy=", easy_sec, "s / Medium=", med_sec, "s"),
-            (" / Hard=", hard_sec, "s / VeryHard=", vhard_sec, "s", mode_desc.as_str(), if(no_early_stop) { ", stop=full-clock)" } else { ", stop=early-on-verified)" })
+            (", mode=shared-pool (", n_gpus, " GPUs: ", format_gpu_ids(&gpu_ids).as_str(), ")", if(no_early_stop) { ", stop=full-clock)" } else { ", stop=first-verified)" })
         )).as_str());
-
-        let suite_cfg = SuiteConfig {
-            eq_list: eq_list,
-            easy_list: easy_list,
-            med_list: med_list,
-            hard_list: hard_list,
-            vhard_list: vhard_list,
-            runs_per_eq: runs_per_eq,
-            typical_need: typical_need,
-            colony_override: colony_override,
-            reset_births: reset_births,
-            vm_tier: vm_tier,
-            super_duper_easy_sec: super_duper_easy_sec,
-            super_easy_sec: super_easy_sec,
-            easy_sec: easy_sec,
-            med_sec: med_sec,
-            hard_sec: hard_sec,
-            vhard_sec: vhard_sec,
-            use_corr: use_corr,
-            no_early_stop: no_early_stop,
-            interactive: interactive,
-            resume_mode: resume_mode,
-            multi_worker: independent_multi,
-            base_seed: base_seed,
-            start_epoch: start_epoch,
-            start_mono: start_mono,
-            out_dir: clone(&out_dir)
-        };
-        let shared_mtx = Mutex::new(SuiteShared {
-            next_pi: 0usize,
-            trial_seq: 0u64,
-            validated: validated,
-            ran: ran,
-            ran_as: ran_as,
-            fatal_err: String::new()
-        });
-
-        if(pending_eqs == 0) {
-            println("All requested equations are already completed in resume state.")
-        } else if(independent_multi) {
-            // Spawn 1 dedicated OS thread (full runtime thread stack via `os_thread_spawn`) +
-            // 1 persistent single-GPU pool per GPU. Each GPU dynamically pulls equations from the shared queue.
-            let mut threads: Vec<u64> = Vec::with_capacity(n_workers);
-            for_n(n_workers) { wi =>
-                let dev_id = gpu_ids[wi];
-                let w_cfg = clone_suite_cfg(&suite_cfg, false, true);
-                let w_mtx = share(&shared_mtx);
-                let w_max_col = max_col;
-                unsafe { glo3_heap_coming() };
-                let tid = unsafe { os_thread_spawn(fn() -> i64 {
-                    run_main(fn() -> i64 / {Console} {
-                        let w_gpus = Vec::from_array([dev_id]);
-                        let feynman_ops = feynman_allowed_ops();
-                        let base_tbl = build_op_table(&feynman_ops, 1);
-                        let gpu_lbl = str_cat((dev_id as i64));
-                        match(open_gpu_colony_pool(&w_gpus, 512, 16, w_max_col, &base_tbl)) {
-                            Err(e) =>
-                                run_host({ eprintln(str_cat(("[GPU ", gpu_lbl.as_str(), "] Failed to initialize GPU pool: ", e.as_str())).as_str()) });
-                                lock(&w_mtx, fn(st: &mut SuiteShared) {
-                                    when(st.fatal_err.is_empty()) {
-                                        st.fatal_err = str_cat(("GPU ", gpu_lbl.as_str(), ": ", e.as_str()))
-                                    }
-                                });
-                                1i64,
-                            Ok(mut pool) =>
-                                println(str_cat(("[GPU ", gpu_lbl.as_str(), "] worker ready: ", pool.summary.as_str())).as_str());
-                                let mut keep_going = true;
-                                while({ keep_going }) {
-                                    match(claim_next_equation(&w_mtx, &w_cfg, gpu_lbl.as_str())) {
-                                        None => keep_going = false,
-                                        Some((eq, running_as, run_i)) =>
-                                            run_equation_on_pool(eq, running_as, run_i, gpu_lbl.as_str(), &w_gpus, &w_cfg, &mut pool, &w_mtx)
-                                    }
-                                };
-                                close_gpu_colony_pool(pool);
-                                println(str_cat(("[GPU ", gpu_lbl.as_str(), "] worker finished.")).as_str());
-                                0i64
-                        }
-                    })
-                }, 0usize) };
-                Vec::push(&mut threads, tid)
+        let mut trial_seq = 0u64;
+        for_n(eq_list.len()) { pi =>
+            let eq = eq_list[pi];
+            let idx = eq - 1;
+            let mut running_as = if(vhard_list.contains(&eq)) { TIER_VERY_HARD }
+                else if(hard_list.contains(&eq)) { TIER_HARD }
+                else if(med_list.contains(&eq)) { TIER_MEDIUM }
+                else if(easy_list.contains(&eq)) { TIER_EASY }
+                else if(super_duper_easy_sec > 0) { TIER_SUPER_DUPER_EASY }
+                else if(super_easy_sec > 0) { TIER_SUPER_EASY }
+                else { TIER_EASY };
+            let mut run_i = 1usize;
+            let mut eq_done = false;
+            when(resume_mode and { ran[idx] > 0 }) {
+                let t_prev = ran_as[idx];
+                let finished_typical = validated[idx] >= typical_need;
+                let finished_all = ran[idx] >= runs_per_eq;
+                let finished_best_hard = (t_prev == TIER_HARD or { t_prev == TIER_VERY_HARD })
+                    and { validated[idx] > 0 }
+                    and { (runs_per_eq - ran[idx]) < (typical_need - validated[idx]) };
+                if(finished_typical or { finished_all } or { finished_best_hard }) { eq_done = true }
+                else when(t_prev != TIER_NONE) { running_as = t_prev; run_i = ran[idx] + 1 }
             };
-            let mut failed_workers = 0usize;
-            while({ threads.len() > 0 }) {
-                match(Vec::pop(&mut threads)) {
-                    Some(tid) =>
-                        let rc = unsafe { os_thread_join(tid) };
-                        when(rc != 0i64) { failed_workers = failed_workers + 1 },
-                    None => ()
+            while({ not(eq_done) and { run_i <= runs_per_eq } }) {
+                let stop_s = tier_stop_sec(running_as, super_duper_easy_sec, super_easy_sec, easy_sec, med_sec, hard_sec, vhard_sec);
+                trial_seq = trial_seq + 1u64;
+                let ts = int_and(int_wrapping_add(base_seed, int_wrapping_mul(trial_seq, 6364136223846793005u64)), 9223372036854775807u64);
+                let run_seed = if(ts == 0u64) { 1337u64 } else { ts };
+                let spec = make_problem(eq, colony_override, use_corr);
+                let cfg = RunConfig {
+                    stop_after_births: 0, stop_after_sec: stop_s, max_generations: 1000000,
+                    reset_after_births: reset_births, log_every_sec: 15, seed: run_seed,
+                    gpus: clone(&gpu_ids), interactive: interactive, quiet: false,
+                    no_early_stop: no_early_stop, log_dir: clone(&out_dir), vm_tier: vm_tier
+                };
+                let res = run_host({
+                    handle { train_beagle_with_pool(&spec, &cfg, &mut pool) }() {
+                        r => r,
+                        on_log(msg) => println(msg.as_str())
+                    }
+                });
+                match(res) {
+                    Err(e) => run_host({ eprintln(str_cat(("Beagle error on Eq", eq, ": ", e.as_str(), ". Retrying...")).as_str()) }),
+                    Ok(best) =>
+                        ran[idx] = ran[idx] + 1;
+                        if(best.verified) {
+                            ran_as[idx] = running_as;
+                            validated[idx] = validated[idx] + 1;
+                            if(validated[idx] >= typical_need) { eq_done = true }
+                            else if((running_as == TIER_HARD or { running_as == TIER_VERY_HARD })
+                                and { validated[idx] > 0 }
+                                and { (runs_per_eq - ran[idx]) < (typical_need - validated[idx]) }) { eq_done = true }
+                            else { run_i = run_i + 1 }
+                        } else {
+                            if(running_as == TIER_SUPER_DUPER_EASY) { running_as = if(super_easy_sec > 0) { TIER_SUPER_EASY } else { TIER_EASY }; ran[idx] = 0; validated[idx] = 0; ran_as[idx] = running_as; run_i = 1 }
+                            else if(running_as == TIER_SUPER_EASY) { running_as = TIER_EASY; ran[idx] = 0; validated[idx] = 0; ran_as[idx] = running_as; run_i = 1 }
+                            else if(running_as == TIER_EASY) { running_as = TIER_MEDIUM; ran[idx] = 0; validated[idx] = 0; ran_as[idx] = running_as; run_i = 1 }
+                            else if(running_as == TIER_MEDIUM) { running_as = TIER_HARD; ran[idx] = 0; validated[idx] = 0; ran_as[idx] = running_as; run_i = 1 }
+                            else if(running_as == TIER_HARD) {
+                                if(validated[idx] > 0 and { (runs_per_eq - ran[idx]) < (typical_need - validated[idx]) }) { ran_as[idx] = running_as; eq_done = true }
+                                else if(run_i == runs_per_eq) { running_as = TIER_VERY_HARD; ran[idx] = 0; validated[idx] = 0; ran_as[idx] = running_as; run_i = 1 }
+                                else { ran_as[idx] = running_as; run_i = run_i + 1 }
+                            } else {
+                                if(validated[idx] > 0 and { (runs_per_eq - ran[idx]) < (typical_need - validated[idx]) }) { ran_as[idx] = running_as; eq_done = true }
+                                else { ran_as[idx] = running_as; run_i = run_i + 1 }
+                            }
+                        };
+                        write_and_maybe_display_results(out_dir.as_str(), &eq_list, &validated, &ran, &ran_as, typical_need, start_epoch, start_mono, true)
                 }
-            };
-            when(failed_workers == n_workers) {
-                let err_s = lock(&shared_mtx, fn(st: &mut SuiteShared) -> String { clone(&st.fatal_err) });
-                eprintln(str_cat(("All GPU workers failed to initialize: ", err_s.as_str())).as_str());
-                exit(1i32)
             }
-        } else {
-            // Single-GPU or explicit `SharedGpu` pooled mode.
-            let pool_gpus = if(shared_gpu) { clone(&gpu_ids) } else { Vec::from_array([gpu_ids[0]]) };
-            let feynman_ops = feynman_allowed_ops();
-            let base_tbl = build_op_table(&feynman_ops, 1);
-            let mut pool = match(open_gpu_colony_pool(&pool_gpus, 512, 16, max_col, &base_tbl)) {
-                Ok(p) => p,
-                Err(e) => eprintln(str_cat(("Failed to initialize GPU pool: ", e.as_str())).as_str()); exit(1i32)
-            };
-            let gpu_lbl = format_gpu_ids(&pool_gpus);
-            let mut keep_going = true;
-            while({ keep_going }) {
-                match(claim_next_equation(&shared_mtx, &suite_cfg, gpu_lbl.as_str())) {
-                    None => keep_going = false,
-                    Some((eq, running_as, run_i)) =>
-                        run_equation_on_pool(eq, running_as, run_i, gpu_lbl.as_str(), &pool_gpus, &suite_cfg, &mut pool, &shared_mtx)
-                }
-            };
-            close_gpu_colony_pool(pool)
+        };
+        close_gpu_colony_pool(pool)
+    } else {
+        // Default: Independent-Colony Race (1 persistent VRAM-resident GPU colony per GPU racing on each trial).
+        let cancel_addr = unsafe { mem_alloc(4usize, 4usize) };
+        let epoch_addr = unsafe { mem_alloc(4usize, 4usize) };
+        let done_addr = unsafe { mem_alloc(4usize, 4usize) };
+
+        let mut init_names: Vec<String> = Vec::with_capacity(n_gpus);
+        let mut init_outcomes: Vec<Option<IslandOutcome>> = Vec::with_capacity(n_gpus);
+        let mut init_tels: Vec<IslandTelemetry> = Vec::with_capacity(n_gpus);
+        for_n(n_gpus) { wi =>
+            Vec::push(&mut init_names, str_cat(("GPU ", gpu_ids[wi] as i64)));
+            Vec::push(&mut init_outcomes, None);
+            Vec::push(&mut init_tels, empty_island_telemetry(gpu_ids[wi], "initializing...", 0u64, init_col))
         };
 
-        let archive_dir = str_cat(("FeynmanAppOutput_", format_epoch_timestamp(start_epoch, "-").as_str()));
+        let ctrl_mtx = Mutex::new(RaceControl {
+            shutdown: false,
+            trial_epoch: 0u32,
+            active_eq: 1,
+            active_use_corr: use_corr,
+            active_colony_override: colony_override,
+            active_stop_sec: 2,
+            active_reset_births: reset_births,
+            active_no_early_stop: no_early_stop,
+            active_vm_tier: vm_tier,
+            active_base_seed: base_seed,
+            active_out_dir: clone(&out_dir),
+            workers_ready: 0,
+            workers_done: 0,
+            init_err: String::new(),
+            gpu_names: init_names,
+            outcomes: init_outcomes,
+            trial_err: String::new()
+        });
+        let tel_mtx = Mutex::new(init_tels);
+
+        // Spawn 1 persistent OS thread (full runtime thread stack) per GPU.
+        // Worker threads perform zero file/console/fiber effects — pure GPU compute + atomic/mutex sync!
+        let mut threads: Vec<u64> = Vec::with_capacity(n_gpus);
+        for_n(n_gpus) { wi =>
+            let dev_id = gpu_ids[wi];
+            let w_ctrl = share(&ctrl_mtx);
+            let w_tel = share(&tel_mtx);
+            let w_max_col = max_col;
+            let w_cancel = cancel_addr;
+            let w_epoch = epoch_addr;
+            let w_done = done_addr;
+            unsafe { glo3_heap_coming() };
+            let tid = unsafe { os_thread_spawn(fn() -> i64 {
+                let w_gpus = Vec::from_array([dev_id]);
+                let feynman_ops = feynman_allowed_ops();
+                let base_tbl = build_op_table(&feynman_ops, 1);
+                match(open_gpu_colony_pool(&w_gpus, 512, 16, w_max_col, &base_tbl)) {
+                    Err(e) =>
+                        let ready_now = lock(&w_ctrl, fn(c: &mut RaceControl) -> u32 {
+                            when(c.init_err.is_empty()) { c.init_err = str_cat(("GPU ", dev_id as i64, ": ", e.as_str())) };
+                            c.workers_ready = c.workers_ready + 1;
+                            c.workers_ready as u32
+                        });
+                        unsafe {
+                            atomic_store<u32>(transmute(w_done), ready_now, 2);
+                            let _ = futex_wake(transmute(w_done), 1); ()
+                        };
+                        1i64,
+                    Ok(mut pool) =>
+                        let dev_name = if(pool.devs.len() > 0) { clone(&pool.devs[0].device_name) } else { String::from("CUDA GPU") };
+                        let dev_name_tel = clone(&dev_name);
+                        lock(&w_tel, fn(ts: &mut Vec<IslandTelemetry>) {
+                            when(wi < ts.len()) {
+                                ts[wi].gpu_ordinal = dev_id;
+                                ts[wi].gpu_name = dev_name_tel
+                            }
+                        });
+                        let ready_now = lock(&w_ctrl, fn(c: &mut RaceControl) -> u32 {
+                            when(wi < c.gpu_names.len()) { c.gpu_names[wi] = dev_name };
+                            c.workers_ready = c.workers_ready + 1;
+                            c.workers_ready as u32
+                        });
+                        unsafe {
+                            atomic_store<u32>(transmute(w_done), ready_now, 2);
+                            let _ = futex_wake(transmute(w_done), 1); ()
+                        };
+
+                        let mut seen_epoch = 0u32;
+                        let mut alive = true;
+                        while({ alive }) {
+                            let cur_ep = unsafe { atomic_load<u32>(transmute(w_epoch), 1) };
+                            if(cur_ep == seen_epoch) {
+                                let _ = unsafe { futex_wait(transmute(w_epoch), seen_epoch, 50000000i64) }; ()
+                            } else {
+                                seen_epoch = cur_ep;
+                                let (do_shut, eq, u_corr, col_ov, stop_s, rst_b, no_es, vmt, b_seed, o_dir) =
+                                    lock(&w_ctrl, fn(c: &mut RaceControl) -> (Bool, usize, Bool, usize, usize, usize, Bool, usize, u64, String) {
+                                        (c.shutdown, c.active_eq, c.active_use_corr, c.active_colony_override,
+                                         c.active_stop_sec, c.active_reset_births, c.active_no_early_stop,
+                                         c.active_vm_tier, c.active_base_seed, clone(&c.active_out_dir))
+                                    });
+                                if(do_shut) {
+                                    alive = false
+                                } else {
+                                    let gpu_seed = mix_island_seed(b_seed, wi);
+                                    let spec = make_problem(eq, col_ov, u_corr);
+                                    let w_cfg = RunConfig {
+                                        stop_after_births: 0,
+                                        stop_after_sec: stop_s,
+                                        max_generations: 1000000,
+                                        reset_after_births: rst_b,
+                                        log_every_sec: 15,
+                                        seed: gpu_seed,
+                                        gpus: clone(&w_gpus),
+                                        interactive: false,
+                                        quiet: true,
+                                        no_early_stop: no_es,
+                                        log_dir: o_dir,
+                                        vm_tier: vmt
+                                    };
+                                    let res = train_beagle_race_island(&spec, &w_cfg, &mut pool, wi, w_cancel, &w_tel);
+                                    let done_now = lock(&w_ctrl, fn(c: &mut RaceControl) -> u32 {
+                                        match(res) {
+                                            Ok(out) => when(wi < c.outcomes.len()) { c.outcomes[wi] = Some(out) },
+                                            Err(e) => when(c.trial_err.is_empty()) { c.trial_err = str_cat(("GPU ", dev_id as i64, ": ", e.as_str())) }
+                                        };
+                                        c.workers_done = c.workers_done + 1;
+                                        c.workers_done as u32
+                                    });
+                                    unsafe {
+                                        atomic_store<u32>(transmute(w_done), done_now, 2);
+                                        let _ = futex_wake(transmute(w_done), 1); ()
+                                    }
+                                }
+                            }
+                        };
+                        close_gpu_colony_pool(pool);
+                        0i64
+                }
+            }, 0usize) };
+            Vec::push(&mut threads, tid)
+        };
+
+        // Wait for all GPU pools to initialize
+        let mut ready = 0usize;
+        while({ ready < n_gpus }) {
+            let cur_r = unsafe { atomic_load<u32>(transmute(done_addr), 1) };
+            ready = lock(&ctrl_mtx, fn(c: &mut RaceControl) -> usize { c.workers_ready });
+            when(ready < n_gpus) {
+                let _ = unsafe { futex_wait(transmute(done_addr), cur_r, 50000000i64) }; ()
+            }
+        };
+        let init_err = lock(&ctrl_mtx, fn(c: &mut RaceControl) -> String { clone(&c.init_err) });
+        when(not(init_err.is_empty())) {
+            lock(&ctrl_mtx, fn(c: &mut RaceControl) { c.shutdown = true; c.trial_epoch = c.trial_epoch + 1u32 });
+            unsafe {
+                atomic_store<u32>(transmute(epoch_addr), 1u32, 2);
+                let _ = futex_wake(transmute(epoch_addr), n_gpus as i64); ()
+            };
+            while({ threads.len() > 0 }) {
+                match(Vec::pop(&mut threads)) { Some(tid) => let _ = unsafe { os_thread_join(tid) }; (), None => () }
+            };
+            unsafe { mem_free(cancel_addr); mem_free(epoch_addr); mem_free(done_addr) };
+            run_host({ eprintln(str_cat(("Failed to initialize GPU pool: ", init_err.as_str())).as_str()); exit(1i32) })
+        };
+
+        let term = tui_enter(interactive);
+        if(term.active) {
+            print(ansi_init())
+        } else {
+            println(str_cat((
+                ("\x1b[1;36mGlorious GPU-Resident BEAGLE — Full Feynman 100 Suite\x1b[0m (", eq_list.len(), " eqs, ", runs_per_eq, " max runs/eq, Typical=", typical_need),
+                (", SuperDuperEasy=", super_duper_easy_sec, "s / SuperEasy=", super_easy_sec, "s / Easy=", easy_sec, "s / Medium=", med_sec, "s"),
+                (" / Hard=", hard_sec, "s / VeryHard=", vhard_sec, "s, mode=race (", n_gpus, " GPU", if(n_gpus == 1) { "" } else { "s" }, ": ", format_gpu_ids(&gpu_ids).as_str(), ")",
+                 if(no_early_stop) { ", stop=full-clock)" } else { ", stop=first-verified)" })
+            )).as_str())
+        };
+
+        let mut trial_seq = 0u64;
+        let mut epoch_seq = 0u32;
+        let mut last_banner = String::new();
+
+        for_n(eq_list.len()) { pi =>
+            let eq = eq_list[pi];
+            let idx = eq - 1;
+            let mut running_as = if(vhard_list.contains(&eq)) { TIER_VERY_HARD }
+                else if(hard_list.contains(&eq)) { TIER_HARD }
+                else if(med_list.contains(&eq)) { TIER_MEDIUM }
+                else if(easy_list.contains(&eq)) { TIER_EASY }
+                else if(super_duper_easy_sec > 0) { TIER_SUPER_DUPER_EASY }
+                else if(super_easy_sec > 0) { TIER_SUPER_EASY }
+                else { TIER_EASY };
+
+            let mut run_i = 1usize;
+            let mut eq_done = false;
+            when(resume_mode and { ran[idx] > 0 }) {
+                let t_prev = ran_as[idx];
+                let finished_typical = validated[idx] >= typical_need;
+                let finished_all = ran[idx] >= runs_per_eq;
+                let finished_best_hard = (t_prev == TIER_HARD or { t_prev == TIER_VERY_HARD })
+                    and { validated[idx] > 0 }
+                    and { (runs_per_eq - ran[idx]) < (typical_need - validated[idx]) };
+                if(finished_typical or { finished_all } or { finished_best_hard }) {
+                    eq_done = true
+                } else when(t_prev != TIER_NONE) {
+                    running_as = t_prev;
+                    run_i = ran[idx] + 1;
+                    when(not(term.active)) {
+                        println(str_cat(("Resuming Eq", eq, " at ", tier_name(running_as), " run ", run_i, "/", runs_per_eq, " (prior ", validated[idx], "/", ran[idx], ")")).as_str())
+                    }
+                }
+            };
+
+            while({ not(eq_done) and { run_i <= runs_per_eq } }) {
+                let stop_s = tier_stop_sec(running_as, super_duper_easy_sec, super_easy_sec, easy_sec, med_sec, hard_sec, vhard_sec);
+                trial_seq = trial_seq + 1u64;
+                let trial_seed = int_and(
+                    int_wrapping_add(base_seed, int_wrapping_mul(trial_seq, 6364136223846793005u64)),
+                    9223372036854775807u64
+                );
+                let run_seed = if(trial_seed == 0u64) { 1337u64 } else { trial_seed };
+                let max_gen_score = MAX_SCORE * 512i32;
+
+                when(not(term.active)) {
+                    println(str_cat((
+                        "\n\x1b[32mbeagle RunFeynman=", eq, " StopAfterSec=", stop_s,
+                        " [", tier_name(running_as), " run ", run_i, "/", runs_per_eq, ", seed=", run_seed as i64, "]\x1b[0m\n"
+                    )).as_str())
+                };
+
+                // Reset per-GPU telemetry & launch all N GPU colonies on this trial simultaneously!
+                let gpu_names_snap = lock(&ctrl_mtx, fn(c: &mut RaceControl) -> Vec<String> {
+                    let mut out = Vec::with_capacity(c.gpu_names.len());
+                    for_n(c.gpu_names.len()) { gi => Vec::push(&mut out, clone(&c.gpu_names[gi])) };
+                    out
+                });
+                lock(&tel_mtx, fn(ts: &mut Vec<IslandTelemetry>) {
+                    for_n(ts.len()) { gi =>
+                        let gseed = mix_island_seed(run_seed, gi);
+                        let nm = if(gi < gpu_names_snap.len()) { gpu_names_snap[gi].as_str() } else { "CUDA GPU" };
+                        ts[gi] = empty_island_telemetry(gpu_ids[gi], nm, gseed, init_col)
+                    }
+                });
+
+                epoch_seq = epoch_seq + 1u32;
+                let cur_epoch = epoch_seq;
+                unsafe {
+                    atomic_store<u32>(transmute(cancel_addr), 0u32, 2);
+                    atomic_store<u32>(transmute(done_addr), 0u32, 2)
+                };
+                lock(&ctrl_mtx, fn(c: &mut RaceControl) {
+                    c.trial_epoch = cur_epoch;
+                    c.active_eq = eq;
+                    c.active_use_corr = use_corr;
+                    c.active_colony_override = colony_override;
+                    c.active_stop_sec = stop_s;
+                    c.active_reset_births = reset_births;
+                    c.active_no_early_stop = no_early_stop;
+                    c.active_vm_tier = vm_tier;
+                    c.active_base_seed = run_seed;
+                    c.active_out_dir = clone(&out_dir);
+                    c.workers_done = 0;
+                    c.trial_err = String::new();
+                    for_n(c.outcomes.len()) { gi => c.outcomes[gi] = None }
+                });
+                unsafe {
+                    atomic_store<u32>(transmute(epoch_addr), cur_epoch, 2);
+                    let _ = futex_wake(transmute(epoch_addr), n_gpus as i64); ()
+                };
+
+                let t_trial0 = fast_monotonic_ns();
+                let mut last_log_ms = -15000i64;
+                let mut done_cnt = 0usize;
+                while({ done_cnt < n_gpus }) {
+                    let cur_d = unsafe { atomic_load<u32>(transmute(done_addr), 1) };
+                    done_cnt = cur_d as usize;
+                    if(term.active) {
+                        let frame = lock(&tel_mtx, fn(ts: &mut Vec<IslandTelemetry>) -> String {
+                            render_race_dashboard(
+                                eq, fit_name, running_as, run_i, runs_per_eq, stop_s, max_gen_score,
+                                &eq_list, &validated, &ran, &ran_as, typical_need,
+                                start_mono, t_trial0, last_banner.as_str(), ts
+                            )
+                        });
+                        print(frame.as_str());
+                        let key = tui_poll_key(&term);
+                        when(key == 113i32 or { key == 81i32 }) {
+                            unsafe {
+                                atomic_store<u32>(transmute(cancel_addr), 2u32, 2);
+                                let _ = futex_wake(transmute(cancel_addr), n_gpus as i64); ()
+                            }
+                        };
+                        when(done_cnt < n_gpus) {
+                            let _ = unsafe { futex_wait(transmute(done_addr), cur_d, 120000000i64) }; ()
+                        }
+                    } else {
+                        let el_ms = (fast_monotonic_ns() - t_trial0) / 1000000;
+                        when(el_ms - last_log_ms >= 15000i64) {
+                            let line = lock(&tel_mtx, fn(ts: &mut Vec<IslandTelemetry>) -> String {
+                                if(ts.len() == 0 or { ts[0].gen == 0 }) { String::new() } else {
+                                    let mut li = 0usize;
+                                    let mut tot_b = 0usize;
+                                    for_n(ts.len()) { gi =>
+                                        tot_b = tot_b + ts[gi].total_births;
+                                        when(gi > 0 and { island_better(&ts[gi], &ts[li]) }) { li = gi }
+                                    };
+                                    let ld = &ts[li];
+                                    str_cat((
+                                        ("[", el_ms / 1000, "s] Gen ", ld.gen, " (r", ld.resets, ", GPU ", ld.gpu_ordinal as i64, "): Score ", ld.score_ms, "ms Evo ", ld.evo_ms, "ms"),
+                                        (" | col ", ld.col_count, ", births ", tot_b, " | top=", ld.cur_top as i64, " ever=", ld.best_score as i64),
+                                        ("/", max_gen_score as i64, " (len ", ld.best_len, ", maxval=", ld.best_val_pass, "/128)")
+                                    ))
+                                }
+                            });
+                            when(not(line.is_empty())) {
+                                last_log_ms = el_ms;
+                                println(line.as_str())
+                            }
+                        };
+                        when(done_cnt < n_gpus) {
+                            let _ = unsafe { futex_wait(transmute(done_addr), cur_d, 200000000i64) }; ()
+                        }
+                    }
+                };
+
+                // Collect all N outcomes and pick the winning GPU colony!
+                let (trial_err, mut outs) = lock(&ctrl_mtx, fn(c: &mut RaceControl) -> (String, Vec<Option<IslandOutcome>>) {
+                    let mut taken: Vec<Option<IslandOutcome>> = Vec::with_capacity(c.outcomes.len());
+                    while({ c.outcomes.len() > 0 }) {
+                        let o = match(Vec::pop(&mut c.outcomes)) { Some(v) => v, None => None };
+                        Vec::push(&mut taken, o)
+                    };
+                    for_n(n_gpus) { _ => Vec::push(&mut c.outcomes, None) };
+                    (clone(&c.trial_err), taken)
+                });
+
+                let mut winner: Option<IslandOutcome> = None;
+                while({ outs.len() > 0 }) {
+                    match(Vec::pop(&mut outs)) {
+                        Some(Some(cand)) =>
+                            winner = match(winner) {
+                                None => Some(cand),
+                                Some(cur) => if(outcome_better(&cand, &cur)) { Some(cand) } else { Some(cur) }
+                            },
+                        _ => ()
+                    }
+                };
+
+                match(&winner) {
+                    None =>
+                        when(not(term.active)) {
+                            run_host({ eprintln(str_cat(("Beagle error while executing equation ", eq, ": ", trial_err.as_str(), ". Retrying...")).as_str()) })
+                        },
+                    Some(win) =>
+                        // Write ONLY the winning GPU's AppOutput report file
+                        when(not(out_dir.is_empty()) and { not(win.file_log.is_empty()) }) {
+                            let lp = str_cat((out_dir.as_str(), "/", win.log_filename.as_str()));
+                            let body = clone(&win.file_log);
+                            run_host({
+                                let _ = make_dir(clone(&out_dir));
+                                let _ = write_text(lp.as_str(), body.as_str()); ()
+                            })
+                        };
+                        let status_tag = if(win.best.verified) { "VERIFIED" } else { "NOT-VERIFIED" };
+                        last_banner = str_cat((
+                            ("Eq", eq, " ", tier_name(running_as), " #", run_i, " -> ", status_tag, " (GPU ", win.gpu_ordinal as i64, ", ", win.v_pass, "/", win.v_tot),
+                            (", ", win.best.time_ms, "ms, gen ", win.gen, ") ", win.latex_final.as_str())
+                        ));
+                        when(not(term.active)) {
+                            println(str_cat(("Winner: GPU ", win.gpu_ordinal as i64, " (", win.gpu_name.as_str(), ", seed=", win.seed as i64, ")")).as_str());
+                            println(str_cat(("Best genome: ", win.inline_final.as_str())).as_str());
+                            println(str_cat(("LaTeX: ", win.latex_final.as_str())).as_str());
+                            println(str_cat((
+                                ("Validation (0.1% tol): ", win.v_pass, "/", win.v_tot, " passed [", status_tag, "] | "),
+                                ("gens=", win.gen, " births=", win.total_births, " resets=", win.reset_count, " | Total wall-clock: ", win.best.time_ms, " ms")
+                            )).as_str())
+                        };
+
+                        ran[idx] = ran[idx] + 1;
+                        if(win.best.verified) {
+                            ran_as[idx] = running_as;
+                            validated[idx] = validated[idx] + 1;
+                            if(validated[idx] >= typical_need) {
+                                write_and_maybe_display_results(out_dir.as_str(), &eq_list, &validated, &ran, &ran_as, typical_need, start_epoch, start_mono, not(term.active));
+                                when(not(term.active)) {
+                                    println(str_cat(("Typical is achieved (", validated[idx], "/", ran[idx], "), skipping the remaining runs...")).as_str())
+                                };
+                                eq_done = true
+                            } else if((running_as == TIER_HARD or { running_as == TIER_VERY_HARD })
+                                and { validated[idx] > 0 }
+                                and { (runs_per_eq - ran[idx]) < (typical_need - validated[idx]) }) {
+                                ran_as[idx] = running_as;
+                                write_and_maybe_display_results(out_dir.as_str(), &eq_list, &validated, &ran, &ran_as, typical_need, start_epoch, start_mono, not(term.active));
+                                when(not(term.active)) {
+                                    println(str_cat(("Best is achieved, typical out of reach (", validated[idx], "/", ran[idx], "), skipping the remaining runs...")).as_str())
+                                };
+                                eq_done = true
+                            } else {
+                                write_and_maybe_display_results(out_dir.as_str(), &eq_list, &validated, &ran, &ran_as, typical_need, start_epoch, start_mono, not(term.active));
+                                run_i = run_i + 1
+                            }
+                        } else {
+                            if(running_as == TIER_SUPER_DUPER_EASY) {
+                                running_as = if(super_easy_sec > 0) { TIER_SUPER_EASY } else { TIER_EASY };
+                                ran[idx] = 0; validated[idx] = 0; ran_as[idx] = running_as;
+                                write_and_maybe_display_results(out_dir.as_str(), &eq_list, &validated, &ran, &ran_as, typical_need, start_epoch, start_mono, not(term.active));
+                                run_i = 1
+                            } else if(running_as == TIER_SUPER_EASY) {
+                                running_as = TIER_EASY;
+                                ran[idx] = 0; validated[idx] = 0; ran_as[idx] = running_as;
+                                write_and_maybe_display_results(out_dir.as_str(), &eq_list, &validated, &ran, &ran_as, typical_need, start_epoch, start_mono, not(term.active));
+                                run_i = 1
+                            } else if(running_as == TIER_EASY) {
+                                running_as = TIER_MEDIUM;
+                                ran[idx] = 0; validated[idx] = 0; ran_as[idx] = running_as;
+                                write_and_maybe_display_results(out_dir.as_str(), &eq_list, &validated, &ran, &ran_as, typical_need, start_epoch, start_mono, not(term.active));
+                                run_i = 1
+                            } else if(running_as == TIER_MEDIUM) {
+                                running_as = TIER_HARD;
+                                ran[idx] = 0; validated[idx] = 0; ran_as[idx] = running_as;
+                                write_and_maybe_display_results(out_dir.as_str(), &eq_list, &validated, &ran, &ran_as, typical_need, start_epoch, start_mono, not(term.active));
+                                run_i = 1
+                            } else if(running_as == TIER_HARD) {
+                                if(validated[idx] > 0 and { (runs_per_eq - ran[idx]) < (typical_need - validated[idx]) }) {
+                                    ran_as[idx] = running_as;
+                                    write_and_maybe_display_results(out_dir.as_str(), &eq_list, &validated, &ran, &ran_as, typical_need, start_epoch, start_mono, not(term.active));
+                                    when(not(term.active)) {
+                                        println(str_cat(("Best is achieved, typical out of reach (", validated[idx], "/", ran[idx], "), skipping the remaining runs...")).as_str())
+                                    };
+                                    eq_done = true
+                                } else if(run_i == runs_per_eq) {
+                                    running_as = TIER_VERY_HARD;
+                                    ran[idx] = 0; validated[idx] = 0; ran_as[idx] = running_as;
+                                    write_and_maybe_display_results(out_dir.as_str(), &eq_list, &validated, &ran, &ran_as, typical_need, start_epoch, start_mono, not(term.active));
+                                    run_i = 1
+                                } else {
+                                    ran_as[idx] = running_as;
+                                    write_and_maybe_display_results(out_dir.as_str(), &eq_list, &validated, &ran, &ran_as, typical_need, start_epoch, start_mono, not(term.active));
+                                    run_i = run_i + 1
+                                }
+                            } else {
+                                if(validated[idx] > 0 and { (runs_per_eq - ran[idx]) < (typical_need - validated[idx]) }) {
+                                    ran_as[idx] = running_as;
+                                    write_and_maybe_display_results(out_dir.as_str(), &eq_list, &validated, &ran, &ran_as, typical_need, start_epoch, start_mono, not(term.active));
+                                    when(not(term.active)) {
+                                        println(str_cat(("Best is achieved, typical out of reach (", validated[idx], "/", ran[idx], "), skipping the remaining runs...")).as_str())
+                                    };
+                                    eq_done = true
+                                } else {
+                                    ran_as[idx] = running_as;
+                                    write_and_maybe_display_results(out_dir.as_str(), &eq_list, &validated, &ran, &ran_as, typical_need, start_epoch, start_mono, not(term.active));
+                                    run_i = run_i + 1
+                                }
+                            }
+                        }
+                }
+            }
+        };
+
+        when(term.active) { print(ansi_exit()) };
+        tui_leave(term);
+
+        // Shut down persistent GPU worker threads cleanly
+        epoch_seq = epoch_seq + 1u32;
+        let shut_epoch = epoch_seq;
+        lock(&ctrl_mtx, fn(c: &mut RaceControl) { c.shutdown = true; c.trial_epoch = shut_epoch });
+        unsafe {
+            atomic_store<u32>(transmute(epoch_addr), shut_epoch, 2);
+            let _ = futex_wake(transmute(epoch_addr), n_gpus as i64); ()
+        };
+        while({ threads.len() > 0 }) {
+            match(Vec::pop(&mut threads)) { Some(tid) => let _ = unsafe { os_thread_join(tid) }; (), None => () }
+        };
+        unsafe { mem_free(cancel_addr); mem_free(epoch_addr); mem_free(done_addr) };
+
+        // Print final suite summary to normal screen once out of TUI
+        let final_sb = build_results_text(&eq_list, &validated, &ran, &ran_as, typical_need, start_epoch, start_mono);
+        println(str_cat(("\x1b[36m", final_sb.as_str(), "\x1b[0m")).as_str())
+    };
+
+    let archive_dir = str_cat(("FeynmanAppOutput_", format_epoch_timestamp(start_epoch, "-").as_str()));
+    run_host({
         match(rename_path(clone(&out_dir), clone(&archive_dir))) {
             Ok(_) => println(str_cat(("Archived suite results to ", archive_dir.as_str(), "/")).as_str()),
             Err(e) => eprintln(str_cat(("Warning: could not rename ", out_dir.as_str(), " to ", archive_dir.as_str(), " (errno ", e.code as i64, ")")).as_str())
