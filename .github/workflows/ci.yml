@@ -1,10 +1,11 @@
 # Glorious BEAGLE CI:
 #   - Bootstraps (and caches) the Glorious Stage 2 toolchain (`glorious2` + `glorious-build`)
 #     from `MalekiRe/glorious` with LLVM 22.
-#   - Builds BOTH `beagle` and `feynman100` (`[[bin]]`) with `glorious-build build --release`
+#   - Builds BOTH `beagle_glorious` (`beagle`, `feynman100`) and `gpu_resident_beagle`
+#     (`gpu_resident_beagle`, `feynman100`, `feynman_tui`) with `glorious-build build --release`
 #     (Full LTO + -O3 + embedded CUDA PTX).
-#   - Verifies the CPU VM + exact Eq1/Eq44/Eq90 128/128 self-test (`beagle --test`).
-#   - Uploads `beagle` and `feynman100` Linux x86-64 binaries as workflow artifacts.
+#   - Verifies the CPU VM + exact Eq1/Eq44/Eq90 128/128 self-test on both engines (`--test`).
+#   - Uploads Linux x86-64 binaries for both packages as workflow artifacts.
 name: BEAGLE CI
 
 on:
@@ -26,7 +27,7 @@ env:
 
 jobs:
   build-and-test:
-    name: Build beagle + feynman100 (Full-LTO + PTX) & self-test
+    name: Build beagle_glorious + gpu_resident_beagle (Full-LTO + PTX) & self-test
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -65,8 +66,17 @@ jobs:
       - name: Bootstrap Glorious toolchain (on cache miss)
         if: steps.cache-glo.outputs.cache-hit != 'true'
         run: |
+          mkdir -p _boot_shim
+          cat << 'EOF' > _boot_shim/weak_stub.c
+          __attribute__((weak)) void glo3_main_run(void) {}
+          EOF
+          cat << EOF > _boot_shim/cc_wrap.sh
+          #!/bin/sh
+          exec cc "\$@" "$PWD/_boot_shim/weak_stub.c"
+          EOF
+          chmod +x _boot_shim/cc_wrap.sh
           cd _glorious
-          sh bootstrap/bootstrap.sh build/bootstrap
+          CC="$PWD/../_boot_shim/cc_wrap.sh" sh bootstrap/bootstrap.sh build/bootstrap
           export GLORIOUS="$PWD/build/bootstrap/glorious2"
           export GLORIOUS_LIBRARY="$PWD/library"
           export GLORIOUS_RT="$PWD/runtime/libglorious_rt.a"
@@ -91,7 +101,10 @@ jobs:
           int cuModuleGetFunction(void *f, unsigned long long m, const char *n) { (void)f; (void)m; (void)n; return 100; }
           int cuMemAlloc_v2(void *d, unsigned long s) { (void)d; (void)s; return 100; }
           int cuMemFree_v2(unsigned long long d) { (void)d; return 100; }
+          int cuMemHostAlloc(void **pp, unsigned long s, unsigned int f) { if (pp) *pp = 0; (void)s; (void)f; return 100; }
+          int cuMemFreeHost(void *p) { (void)p; return 100; }
           int cuMemcpyHtoD_v2(unsigned long long d, const void *s, unsigned long n) { (void)d; (void)s; (void)n; return 100; }
+          int cuMemcpyHtoDAsync_v2(unsigned long long d, const void *s, unsigned long n, unsigned long long st) { (void)d; (void)s; (void)n; (void)st; return 100; }
           int cuMemcpyDtoH_v2(void *d, unsigned long long s, unsigned long n) { (void)d; (void)s; (void)n; return 100; }
           int cuLaunchKernel(unsigned long long f, unsigned int gx, unsigned int gy, unsigned int gz,
                              unsigned int bx, unsigned int by, unsigned int bz, unsigned int sm,
@@ -104,7 +117,7 @@ jobs:
           sudo ln -sf /usr/lib/x86_64-linux-gnu/libcuda.so.1 /usr/lib/x86_64-linux-gnu/libcuda.so
           sudo ldconfig
 
-      - name: Build beagle & feynman100 (Full LTO + -O3 + embedded CUDA PTX)
+      - name: Build beagle_glorious (beagle + feynman100)
         run: |
           export GLORIOUS="$PWD/_glorious/build/bootstrap/glorious2"
           export GLORIOUS_LIBRARY="$PWD/_glorious/library"
@@ -117,17 +130,44 @@ jobs:
           readelf -d beagle_glorious/target/bin/beagle | grep -E 'NEEDED.*libcuda\.so\.1'
           readelf -d beagle_glorious/target/bin/feynman100 | grep -E 'NEEDED.*libcuda\.so\.1'
 
-      - name: Run BEAGLE CPU VM & Feynman exact 128/128 self-test
+      - name: Build gpu_resident_beagle (gpu_resident_beagle + feynman100 + feynman_tui)
+        run: |
+          export GLORIOUS="$PWD/_glorious/build/bootstrap/glorious2"
+          export GLORIOUS_LIBRARY="$PWD/_glorious/library"
+          export GLORIOUS_RT="$PWD/_glorious/build/bootstrap/libglorious_rt.a"
+          export GLORIOUS_CPU="x86-64-v3"
+          "$PWD/_glorious/build/bootstrap/glorious-build" --manifest-path gpu_resident_beagle build --release
+          ls -lh gpu_resident_beagle/target/bin/
+          test -x gpu_resident_beagle/target/bin/gpu_resident_beagle
+          test -x gpu_resident_beagle/target/bin/feynman100
+          test -x gpu_resident_beagle/target/bin/feynman_tui
+          readelf -d gpu_resident_beagle/target/bin/gpu_resident_beagle | grep -E 'NEEDED.*libcuda\.so\.1'
+          readelf -d gpu_resident_beagle/target/bin/feynman100 | grep -E 'NEEDED.*libcuda\.so\.1'
+
+      - name: Run BEAGLE CPU VM & Feynman exact 128/128 self-test (both engines)
         run: |
           out=$(./beagle_glorious/target/bin/beagle --test)
           echo "$out"
           printf '%s\n' "$out" | grep -q 'BEAGLE_VM_TEST_OK'
+          out_gpu=$(./gpu_resident_beagle/target/bin/gpu_resident_beagle --test)
+          echo "$out_gpu"
+          printf '%s\n' "$out_gpu" | grep -q 'BEAGLE_VM_TEST_OK'
 
-      - name: Upload beagle & feynman100 artifacts
+      - name: Upload beagle_glorious artifacts
         uses: actions/upload-artifact@v4
         with:
           name: beagle-glorious-linux-x86_64
           path: |
             beagle_glorious/target/bin/beagle
             beagle_glorious/target/bin/feynman100
+          retention-days: 14
+
+      - name: Upload gpu_resident_beagle artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: gpu-resident-beagle-linux-x86_64
+          path: |
+            gpu_resident_beagle/target/bin/gpu_resident_beagle
+            gpu_resident_beagle/target/bin/feynman100
+            gpu_resident_beagle/target/bin/feynman_tui
           retention-days: 14

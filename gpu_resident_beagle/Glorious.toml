@@ -1,5 +1,5 @@
 [package]
-name = "gpu-resident-beagle"
+name = "gpu_resident_beagle"
 version = "1.0.0"
 entry = "beagle.glorious"
 description = "100% GPU-Resident Pure-Glorious Genetic Programming / Symbolic Regression engine"
@@ -9,7 +9,7 @@ name = "feynman100"
 entry = "feynman100_suite.glorious"
 
 [[bin]]
-name = "feynman-tui"
+name = "feynman_tui"
 entry = "feynman_tui.glorious"
 
 [build]
