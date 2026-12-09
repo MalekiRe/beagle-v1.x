@@ -818,8 +818,11 @@ pub fn beagle_init_colony(
 // ---------------------------------------------------------------- Kernels 2 & 3: VRAM-Resident Fitness Evaluators
 
 const SMEM_WA: u32    = 832u32;
-const SMEM_WB: u32    = 960u32;
-const SMEM_WC: u32    = 1088u32;
+const SMEM_WB: u32    = 896u32;
+const SMEM_WC: u32    = 960u32;
+const SMEM_WD: u32    = 1024u32;
+const SMEM_WE: u32    = 1088u32;
+const SMEM_WF: u32    = 1152u32;
 const SMEM_MEANS: u32 = 1216u32;
 
 #[inline(never)]
@@ -937,18 +940,27 @@ fn gpu_eval_vm_slow(cmds_ptr: u64, s0_off: u32, n_cmds: u32, inputs_ptr: u64, ti
     if(bad != 0u32 or { sp == 0u32 }) { gpu_f32_from_bits(2143289344u32) } else { stack[0] }
 }
 
+// 2x-ILP Dual-Experiment-Per-Thread zero-`.local` register-TOS VM!
+// Each thread evaluates TWO experiments `(e0, e1)` in lockstep, sharing 100% of control state
+// (`off`, `lo`, `op`, `sp`, `c0_k..c7_k`, `ld.shared.u32`, `brx.idx.uni`) -> 2x fewer dispatches & 2x FP32/SFU ILP!
 #[inline(always)]
 #[fast_math]
-fn gpu_eval_smem_vm(cmds_ptr: u64, s0_off: u32, n_cmds: u32, inputs_ptr: u64, tid: u32, n_exps: u32) -> f32 {
-    if(n_cmds == 0u32) { gpu_f32_from_bits(2143289344u32) }
-    else {
-    let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-    let (mut s4, mut s5, mut s6, mut s7) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+fn gpu_eval_smem_vm2(cmds_ptr: u64, s0_off: u32, n_cmds: u32, inputs_ptr: u64, e0: u32, e1: u32, n_exps: u32) -> (f32, f32) {
+    if(n_cmds == 0u32) {
+        let nan = gpu_f32_from_bits(2143289344u32);
+        (nan, nan)
+    } else {
+    let (mut a0, mut a1, mut a2, mut a3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut a4, mut a5, mut a6, mut a7) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut b0, mut b1, mut b2, mut b3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut b4, mut b5, mut b6, mut b7) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
     let mut sp = 0u32;
     let (mut c0_k, mut c1_k, mut c2_k, mut c3_k) = (0u32, 0u32, 0u32, 0u32);
     let (mut c4_k, mut c5_k, mut c6_k, mut c7_k) = (0u32, 0u32, 0u32, 0u32);
-    let (mut c0_v, mut c1_v, mut c2_v, mut c3_v) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-    let (mut c4_v, mut c5_v, mut c6_v, mut c7_v) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut c0_a, mut c1_a, mut c2_a, mut c3_a) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut c4_a, mut c5_a, mut c6_a, mut c7_a) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut c0_b, mut c1_b, mut c2_b, mut c3_b) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut c4_b, mut c5_b, mut c6_b, mut c7_b) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
 
     let mut need_slow = 0u32;
     let mut off = 0u32;
@@ -957,116 +969,194 @@ fn gpu_eval_smem_vm(cmds_ptr: u64, s0_off: u32, n_cmds: u32, inputs_ptr: u64, ti
         let op = int_and(lo, 31u32);
         if(op == OP_LOAD) {
             if(sp >= 8u32) { need_slow = 1u32; lo = OP_END } else {
-                let idx = int_shr(lo, 8u32);
+                let base = int_shr(lo, 8u32) * n_exps;
                 off = off + 8u32; lo = gpu_ld_shared_u32(off);
-                let x = gpu_ld_global_f32(inputs_ptr, (idx * n_exps + tid) as u64);
-                s7 = s6; s6 = s5; s5 = s4; s4 = s3; s3 = s2; s2 = s1; s1 = s0; s0 = x; sp = sp + 1u32
+                let xa = gpu_ld_global_f32(inputs_ptr, (base + e0) as u64);
+                let xb = gpu_ld_global_f32(inputs_ptr, (base + e1) as u64);
+                a7 = a6; a6 = a5; a5 = a4; a4 = a3; a3 = a2; a2 = a1; a1 = a0; a0 = xa;
+                b7 = b6; b6 = b5; b5 = b4; b4 = b3; b3 = b2; b2 = b1; b1 = b0; b0 = xb;
+                sp = sp + 1u32
             }
         } else if(op == OP_CONST) {
             if(sp >= 8u32) { need_slow = 1u32; lo = OP_END } else {
                 let x = gpu_ld_shared_f32(off + 4u32);
                 off = off + 8u32; lo = gpu_ld_shared_u32(off);
-                s7 = s6; s6 = s5; s5 = s4; s4 = s3; s3 = s2; s2 = s1; s1 = s0; s0 = x; sp = sp + 1u32
+                a7 = a6; a6 = a5; a5 = a4; a4 = a3; a3 = a2; a2 = a1; a1 = a0; a0 = x;
+                b7 = b6; b6 = b5; b5 = b4; b4 = b3; b3 = b2; b2 = b1; b1 = b0; b0 = x;
+                sp = sp + 1u32
             }
         } else if(op == OP_ADD) {
             off = off + 8u32; lo = gpu_ld_shared_u32(off);
-            s0 = (FastF32 { val: s1 } + FastF32 { val: s0 }).val; s1 = s2; s2 = s3; s3 = s4; s4 = s5; s5 = s6; s6 = s7; sp = sp - 1u32
+            a0 = (FastF32 { val: a1 } + FastF32 { val: a0 }).val; a1 = a2; a2 = a3; a3 = a4; a4 = a5; a5 = a6; a6 = a7;
+            b0 = (FastF32 { val: b1 } + FastF32 { val: b0 }).val; b1 = b2; b2 = b3; b3 = b4; b4 = b5; b5 = b6; b6 = b7;
+            sp = sp - 1u32
         } else if(op == OP_SUB) {
             off = off + 8u32; lo = gpu_ld_shared_u32(off);
-            s0 = (FastF32 { val: s1 } - FastF32 { val: s0 }).val; s1 = s2; s2 = s3; s3 = s4; s4 = s5; s5 = s6; s6 = s7; sp = sp - 1u32
+            a0 = (FastF32 { val: a1 } - FastF32 { val: a0 }).val; a1 = a2; a2 = a3; a3 = a4; a4 = a5; a5 = a6; a6 = a7;
+            b0 = (FastF32 { val: b1 } - FastF32 { val: b0 }).val; b1 = b2; b2 = b3; b3 = b4; b4 = b5; b5 = b6; b6 = b7;
+            sp = sp - 1u32
         } else if(op == OP_MUL) {
             off = off + 8u32; lo = gpu_ld_shared_u32(off);
-            s0 = (FastF32 { val: s1 } * FastF32 { val: s0 }).val; s1 = s2; s2 = s3; s3 = s4; s4 = s5; s5 = s6; s6 = s7; sp = sp - 1u32
+            a0 = (FastF32 { val: a1 } * FastF32 { val: a0 }).val; a1 = a2; a2 = a3; a3 = a4; a4 = a5; a5 = a6; a6 = a7;
+            b0 = (FastF32 { val: b1 } * FastF32 { val: b0 }).val; b1 = b2; b2 = b3; b3 = b4; b4 = b5; b5 = b6; b6 = b7;
+            sp = sp - 1u32
         } else if(op == OP_DIV) {
             off = off + 8u32; lo = gpu_ld_shared_u32(off);
-            s0 = (FastF32 { val: s1 } / FastF32 { val: s0 }).val; s1 = s2; s2 = s3; s3 = s4; s4 = s5; s5 = s6; s6 = s7; sp = sp - 1u32
+            a0 = (FastF32 { val: a1 } / FastF32 { val: a0 }).val; a1 = a2; a2 = a3; a3 = a4; a4 = a5; a5 = a6; a6 = a7;
+            b0 = (FastF32 { val: b1 } / FastF32 { val: b0 }).val; b1 = b2; b2 = b3; b3 = b4; b4 = b5; b5 = b6; b6 = b7;
+            sp = sp - 1u32
         } else if(op == OP_DUP) {
             if(sp >= 8u32) { need_slow = 1u32; lo = OP_END } else {
                 off = off + 8u32; lo = gpu_ld_shared_u32(off);
-                s7 = s6; s6 = s5; s5 = s4; s4 = s3; s3 = s2; s2 = s1; s1 = s0; sp = sp + 1u32
+                a7 = a6; a6 = a5; a5 = a4; a4 = a3; a3 = a2; a2 = a1; a1 = a0;
+                b7 = b6; b6 = b5; b5 = b4; b4 = b3; b3 = b2; b2 = b1; b1 = b0;
+                sp = sp + 1u32
             }
         } else if(op == OP_DEL) {
             off = off + 8u32; lo = gpu_ld_shared_u32(off);
-            s0 = s1; s1 = s2; s2 = s3; s3 = s4; s4 = s5; s5 = s6; s6 = s7; sp = sp - 1u32
+            a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5; a5 = a6; a6 = a7;
+            b0 = b1; b1 = b2; b2 = b3; b3 = b4; b4 = b5; b5 = b6; b6 = b7;
+            sp = sp - 1u32
         } else if(op == OP_SWAP) {
             off = off + 8u32; lo = gpu_ld_shared_u32(off);
-            let t = s0; s0 = s1; s1 = t
+            let ta = a0; a0 = a1; a1 = ta;
+            let tb = b0; b0 = b1; b1 = tb
         } else if(op == OP_SIGN) {
             off = off + 8u32; lo = gpu_ld_shared_u32(off);
-            s0 = (FastF32 { val: 0.0f32 } - FastF32 { val: s0 }).val
+            a0 = (FastF32 { val: 0.0f32 } - FastF32 { val: a0 }).val;
+            b0 = (FastF32 { val: 0.0f32 } - FastF32 { val: b0 }).val
         } else if(op == OP_SQUARE) {
             off = off + 8u32; lo = gpu_ld_shared_u32(off);
-            let a = FastF32 { val: s0 }; s0 = (a * a).val
+            let fa = FastF32 { val: a0 }; a0 = (fa * fa).val;
+            let fb = FastF32 { val: b0 }; b0 = (fb * fb).val
         } else if(op == OP_CUBE) {
             off = off + 8u32; lo = gpu_ld_shared_u32(off);
-            let a = FastF32 { val: s0 }; s0 = (a * a * a).val
+            let fa = FastF32 { val: a0 }; a0 = (fa * fa * fa).val;
+            let fb = FastF32 { val: b0 }; b0 = (fb * fb * fb).val
         } else if(op == OP_SQRT) {
             off = off + 8u32; lo = gpu_ld_shared_u32(off);
-            s0 = FastF32 { val: s0 }.sqrt().val
+            a0 = FastF32 { val: a0 }.sqrt().val;
+            b0 = FastF32 { val: b0 }.sqrt().val
         } else if(op == OP_CBRT) {
             off = off + 8u32; lo = gpu_ld_shared_u32(off);
-            s0 = gpu_cbrt_f32(FastF32 { val: s0 }).val
+            a0 = gpu_cbrt_f32(FastF32 { val: a0 }).val;
+            b0 = gpu_cbrt_f32(FastF32 { val: b0 }).val
         } else if(op == OP_LN) {
             off = off + 8u32; lo = gpu_ld_shared_u32(off);
-            s0 = gpu_ln_f32(FastF32 { val: s0 }).val
+            a0 = gpu_ln_f32(FastF32 { val: a0 }).val;
+            b0 = gpu_ln_f32(FastF32 { val: b0 }).val
         } else if(op == OP_SIN) {
             off = off + 8u32; lo = gpu_ld_shared_u32(off);
-            s0 = gpu_f32_sin(s0)
+            a0 = gpu_f32_sin(a0);
+            b0 = gpu_f32_sin(b0)
         } else if(op == OP_COS) {
             off = off + 8u32; lo = gpu_ld_shared_u32(off);
-            s0 = gpu_f32_cos(s0)
+            a0 = gpu_f32_cos(a0);
+            b0 = gpu_f32_cos(b0)
         } else if(op == OP_TAN) {
             off = off + 8u32; lo = gpu_ld_shared_u32(off);
-            s0 = (FastF32 { val: gpu_f32_sin(s0) } / FastF32 { val: gpu_f32_cos(s0) }).val
+            a0 = (FastF32 { val: gpu_f32_sin(a0) } / FastF32 { val: gpu_f32_cos(a0) }).val;
+            b0 = (FastF32 { val: gpu_f32_sin(b0) } / FastF32 { val: gpu_f32_cos(b0) }).val
         } else if(op == OP_ARCSIN) {
             off = off + 8u32; lo = gpu_ld_shared_u32(off);
-            s0 = gpu_asin_f32(FastF32 { val: s0 }).val
+            a0 = gpu_asin_f32(FastF32 { val: a0 }).val;
+            b0 = gpu_asin_f32(FastF32 { val: b0 }).val
         } else if(op == OP_ARCCOS) {
             off = off + 8u32; lo = gpu_ld_shared_u32(off);
-            s0 = gpu_acos_f32(FastF32 { val: s0 }).val
+            a0 = gpu_acos_f32(FastF32 { val: a0 }).val;
+            b0 = gpu_acos_f32(FastF32 { val: b0 }).val
         } else if(op == OP_ARCTAN) {
             off = off + 8u32; lo = gpu_ld_shared_u32(off);
-            s0 = gpu_atan_f32(FastF32 { val: s0 }).val
+            a0 = gpu_atan_f32(FastF32 { val: a0 }).val;
+            b0 = gpu_atan_f32(FastF32 { val: b0 }).val
         } else if(op == OP_TANH) {
             off = off + 8u32; lo = gpu_ld_shared_u32(off);
-            s0 = gpu_tanh_f32(FastF32 { val: s0 }).val
+            a0 = gpu_tanh_f32(FastF32 { val: a0 }).val;
+            b0 = gpu_tanh_f32(FastF32 { val: b0 }).val
         } else if(op == OP_EXP) {
             off = off + 8u32; lo = gpu_ld_shared_u32(off);
-            s0 = gpu_exp_f32(FastF32 { val: s0 }).val
+            a0 = gpu_exp_f32(FastF32 { val: a0 }).val;
+            b0 = gpu_exp_f32(FastF32 { val: b0 }).val
         } else if(op == OP_POW) {
             off = off + 8u32; lo = gpu_ld_shared_u32(off);
-            s0 = gpu_f32_exp2((FastF32 { val: s0 } * FastF32 { val: gpu_f32_log2(s1) }).val);
-            s1 = s2; s2 = s3; s3 = s4; s4 = s5; s5 = s6; s6 = s7; sp = sp - 1u32
+            a0 = gpu_f32_exp2((FastF32 { val: a0 } * FastF32 { val: gpu_f32_log2(a1) }).val);
+            a1 = a2; a2 = a3; a3 = a4; a4 = a5; a5 = a6; a6 = a7;
+            b0 = gpu_f32_exp2((FastF32 { val: b0 } * FastF32 { val: gpu_f32_log2(b1) }).val);
+            b1 = b2; b2 = b3; b3 = b4; b4 = b5; b5 = b6; b6 = b7;
+            sp = sp - 1u32
         } else if(op == OP_COPY) {
             let key = int_shr(lo, 8u32) + 1u32;
             off = off + 8u32; lo = gpu_ld_shared_u32(off);
-            if(c0_k == 0u32) { c0_k = key; c0_v = s0 }
-            else if(c1_k == 0u32) { c1_k = key; c1_v = s0 }
-            else if(c2_k == 0u32) { c2_k = key; c2_v = s0 }
-            else if(c3_k == 0u32) { c3_k = key; c3_v = s0 }
-            else if(c4_k == 0u32) { c4_k = key; c4_v = s0 }
-            else if(c5_k == 0u32) { c5_k = key; c5_v = s0 }
-            else if(c6_k == 0u32) { c6_k = key; c6_v = s0 }
-            else if(c7_k == 0u32) { c7_k = key; c7_v = s0 }
+            if(c0_k == 0u32) { c0_k = key; c0_a = a0; c0_b = b0 }
+            else if(c1_k == 0u32) { c1_k = key; c1_a = a0; c1_b = b0 }
+            else if(c2_k == 0u32) { c2_k = key; c2_a = a0; c2_b = b0 }
+            else if(c3_k == 0u32) { c3_k = key; c3_a = a0; c3_b = b0 }
+            else if(c4_k == 0u32) { c4_k = key; c4_a = a0; c4_b = b0 }
+            else if(c5_k == 0u32) { c5_k = key; c5_a = a0; c5_b = b0 }
+            else if(c6_k == 0u32) { c6_k = key; c6_a = a0; c6_b = b0 }
+            else if(c7_k == 0u32) { c7_k = key; c7_a = a0; c7_b = b0 }
             else { need_slow = 1u32; lo = OP_END }
         } else when(op == OP_PASTE) {
             if(sp >= 8u32) { need_slow = 1u32; lo = OP_END } else {
                 let key = int_shr(lo, 8u32) + 1u32;
                 off = off + 8u32; lo = gpu_ld_shared_u32(off);
-                let mut v = gpu_f32_from_bits(2143289344u32);
-                if(c0_k == key) { c0_k = 0u32; v = c0_v }
-                else if(c1_k == key) { c1_k = 0u32; v = c1_v }
-                else if(c2_k == key) { c2_k = 0u32; v = c2_v }
-                else if(c3_k == key) { c3_k = 0u32; v = c3_v }
-                else if(c4_k == key) { c4_k = 0u32; v = c4_v }
-                else if(c5_k == key) { c5_k = 0u32; v = c5_v }
-                else if(c6_k == key) { c6_k = 0u32; v = c6_v }
-                else if(c7_k == key) { c7_k = 0u32; v = c7_v } else { () };
-                s7 = s6; s6 = s5; s5 = s4; s4 = s3; s3 = s2; s2 = s1; s1 = s0; s0 = v; sp = sp + 1u32
+                let mut va = gpu_f32_from_bits(2143289344u32);
+                let mut vb = va;
+                if(c0_k == key) { c0_k = 0u32; va = c0_a; vb = c0_b }
+                else if(c1_k == key) { c1_k = 0u32; va = c1_a; vb = c1_b }
+                else if(c2_k == key) { c2_k = 0u32; va = c2_a; vb = c2_b }
+                else if(c3_k == key) { c3_k = 0u32; va = c3_a; vb = c3_b }
+                else if(c4_k == key) { c4_k = 0u32; va = c4_a; vb = c4_b }
+                else if(c5_k == key) { c5_k = 0u32; va = c5_a; vb = c5_b }
+                else if(c6_k == key) { c6_k = 0u32; va = c6_a; vb = c6_b }
+                else if(c7_k == key) { c7_k = 0u32; va = c7_a; vb = c7_b } else { () };
+                a7 = a6; a6 = a5; a5 = a4; a4 = a3; a3 = a2; a2 = a1; a1 = a0; a0 = va;
+                b7 = b6; b6 = b5; b5 = b4; b4 = b3; b3 = b2; b2 = b1; b1 = b0; b0 = vb;
+                sp = sp + 1u32
             }
         }
     };
-    if(need_slow != 0u32) { gpu_eval_vm_slow(cmds_ptr, s0_off, n_cmds, inputs_ptr, tid, n_exps) } else { s0 }
+    if(need_slow != 0u32) {
+        (gpu_eval_vm_slow(cmds_ptr, s0_off, n_cmds, inputs_ptr, e0, n_exps),
+         gpu_eval_vm_slow(cmds_ptr, s0_off, n_cmds, inputs_ptr, e1, n_exps))
+    } else { (a0, b0) }
+    }
+}
+
+#[inline(always)]
+#[fast_math]
+fn gpu_corr_score_from_u(u_raw: f32, vc_total: u32, inv_match: u32, n_exps: u32) -> i32 {
+    let u = FastF32 { val: if(gpu_is_valid_f32(u_raw) != 0u32) { gpu_f32_min(1.0f32, gpu_f32_max(0.0f32, u_raw)) } else { 1.0f32 } };
+    let p1 = FastF32 { val: 4.0f32 } - u;
+    let p2 = (FastF32 { val: 0.0f32 } - u).fma(p1, FastF32 { val: 6.0f32 });
+    let p3 = (FastF32 { val: 0.0f32 } - u).fma(p2, FastF32 { val: 4.0f32 });
+    let delta = u * p3;
+    let max_v = MAX_SCORE * (vc_total as i32);
+    let deficit = gpu_f32_to_i32((FastF32 { val: 1000000.0f32 } * FastF32 { val: gpu_f32_from_u32(vc_total) }).fma(delta, FastF32 { val: 0.5f32 }).val);
+    let deficit_c = if(deficit < 0i32) { 0i32 } else if(deficit > max_v) { max_v } else { deficit };
+    let good_part = max_v - deficit_c;
+    let mism = (n_exps as i32) - (vc_total as i32) - (inv_match as i32);
+    good_part - MAX_SCORE * (mism - (inv_match as i32))
+}
+
+#[inline(always)]
+#[fast_math]
+fn gpu_std_point_score(output: f32, target: f32) -> i32 {
+    let ov = gpu_is_valid_f32(output);
+    let tv = gpu_is_valid_f32(target);
+    if(ov != 0u32 and { tv != 0u32 }) {
+        let ao = gpu_f32_abs(output);
+        let at = gpu_f32_abs(target);
+        let sm = FastF32 { val: gpu_f32_min(ao, at) };
+        let bg = FastF32 { val: gpu_f32_max(ao, at) };
+        let ratio = if(bg.val == 0.0f32) { FastF32 { val: 1.0f32 } } else { sm / bg };
+        let pen = if((FastF32 { val: output } * FastF32 { val: target }).val < 0.0f32) { FastF32 { val: 90909.0f32 } } else { FastF32 { val: 0.0f32 } };
+        let r = gpu_f32_to_i32(FastF32 { val: 1000000.0f32 }.fma(ratio, FastF32 { val: 0.5f32 } - pen).val);
+        if(r > MAX_SCORE) { MAX_SCORE } else { r }
+    } else if(ov != tv) {
+        0i32 - MAX_SCORE
+    } else {
+        MAX_SCORE
     }
 }
 
@@ -1082,7 +1172,7 @@ fn block_reduce_sum_u32(v: u32, lane: u32, wid: u32, nwarps: u32, smem_off: u32)
 }
 
 #[gpu_kernel]
-#[launch_bounds(512, 3)]
+#[launch_bounds(256, 4)]
 #[smem(2048)]
 #[fast_math]
 #[uniform]
@@ -1100,9 +1190,10 @@ pub fn beagle_eval_corr_res(
 ) {
     let org = org_base + gpu_bid_x();
     let tid = gpu_tid_x();
+    let bdim = gpu_bdim_x();
     let lane = gpu_lane_id();
     let wid = gpu_warp_id();
-    let nwarps = int_shr(gpu_bdim_x() + 31u32, 5u32);
+    let nwarps = int_shr(bdim + 31u32, 5u32);
 
     let s0 = gpu_ld_global_u32(offsets_ptr, org as u64);
     let n_cmds = gpu_ld_global_u32(lens_ptr, org as u64);
@@ -1115,21 +1206,41 @@ pub fn beagle_eval_corr_res(
     };
     gpu_syncthreads();
 
-    let output = gpu_eval_smem_vm(cmds_ptr, s0, n_cmds, inputs_ptr, tid, n_exps);
-    let target = gpu_ld_global_f32(targets_ptr, tid as u64);
-    let ov = gpu_is_valid_f32(output);
-    let tv = gpu_is_valid_f32(target);
-    let both_v = if(ov != 0u32 and { tv != 0u32 }) { 1u32 } else { 0u32 };
-    let both_inv = if(ov == 0u32 and { tv == 0u32 }) { 1u32 } else { 0u32 };
+    let e0 = tid;
+    let e1_raw = tid + bdim;
+    let has1 = if(e1_raw < n_exps) { 1u32 } else { 0u32 };
+    let e1 = if(has1 != 0u32) { e1_raw } else { 0u32 };
 
-    let w_vc = warp_reduce_sum_u32(both_v + int_shl(both_inv, 16u32));
-    let w_so = warp_reduce_sum_f32(if(both_v != 0u32) { output } else { 0.0f32 });
-    let w_st = warp_reduce_sum_f32(if(both_v != 0u32) { target } else { 0.0f32 });
+    let (out0, out1) = gpu_eval_smem_vm2(cmds_ptr, s0, n_cmds, inputs_ptr, e0, e1, n_exps);
+    let tgt0 = gpu_ld_global_f32(targets_ptr, e0 as u64);
+    let tgt1 = gpu_ld_global_f32(targets_ptr, e1 as u64);
+    let ov0 = gpu_is_valid_f32(out0); let tv0 = gpu_is_valid_f32(tgt0);
+    let ov1 = gpu_is_valid_f32(out1); let tv1 = gpu_is_valid_f32(tgt1);
+    let bv0 = if(ov0 != 0u32 and { tv0 != 0u32 }) { 1u32 } else { 0u32 };
+    let bi0 = if(ov0 == 0u32 and { tv0 == 0u32 }) { 1u32 } else { 0u32 };
+    let bv1 = if(has1 != 0u32 and { ov1 != 0u32 } and { tv1 != 0u32 }) { 1u32 } else { 0u32 };
+    let bi1 = if(has1 != 0u32 and { ov1 == 0u32 } and { tv1 == 0u32 }) { 1u32 } else { 0u32 };
+
+    let o0 = FastF32 { val: if(bv0 != 0u32) { out0 } else { 0.0f32 } };
+    let t0 = FastF32 { val: if(bv0 != 0u32) { tgt0 } else { 0.0f32 } };
+    let o1 = FastF32 { val: if(bv1 != 0u32) { out1 } else { 0.0f32 } };
+    let t1 = FastF32 { val: if(bv1 != 0u32) { tgt1 } else { 0.0f32 } };
+
+    // Fused 1-pass 6-way warp reduction across 8 warps!
+    let w_vc  = warp_reduce_sum_u32((bv0 + bv1) + int_shl(bi0 + bi1, 16u32));
+    let w_so  = warp_reduce_sum_f32((o0 + o1).val);
+    let w_st  = warp_reduce_sum_f32((t0 + t1).val);
+    let w_soo = warp_reduce_sum_f32((o0 * o0 + o1 * o1).val);
+    let w_stt = warp_reduce_sum_f32((t0 * t0 + t1 * t1).val);
+    let w_sot = warp_reduce_sum_f32((o0 * t0 + o1 * t1).val);
     when(lane == 0u32) {
         let woff = int_shl(wid, 2u32);
         gpu_st_shared_u32(SMEM_WA + woff, w_vc);
         gpu_st_shared_f32(SMEM_WB + woff, w_so);
-        gpu_st_shared_f32(SMEM_WC + woff, w_st)
+        gpu_st_shared_f32(SMEM_WC + woff, w_st);
+        gpu_st_shared_f32(SMEM_WD + woff, w_soo);
+        gpu_st_shared_f32(SMEM_WE + woff, w_stt);
+        gpu_st_shared_f32(SMEM_WF + woff, w_sot)
     };
     gpu_syncthreads();
 
@@ -1137,108 +1248,125 @@ pub fn beagle_eval_corr_res(
     let mut inv_match = 0u32;
     when(wid == 0u32) {
         let loff = int_shl(lane, 2u32);
-        let l_vc = if(lane < nwarps) { gpu_ld_shared_u32(SMEM_WA + loff) } else { 0u32 };
-        let l_so = if(lane < nwarps) { gpu_ld_shared_f32(SMEM_WB + loff) } else { 0.0f32 };
-        let l_st = if(lane < nwarps) { gpu_ld_shared_f32(SMEM_WC + loff) } else { 0.0f32 };
-        let r_pk = warp_reduce_sum_u32(l_vc);
-        let r_so = warp_reduce_sum_f32(l_so);
-        let r_st = warp_reduce_sum_f32(l_st);
+        let l_vc  = if(lane < nwarps) { gpu_ld_shared_u32(SMEM_WA + loff) } else { 0u32 };
+        let l_so  = if(lane < nwarps) { gpu_ld_shared_f32(SMEM_WB + loff) } else { 0.0f32 };
+        let l_st  = if(lane < nwarps) { gpu_ld_shared_f32(SMEM_WC + loff) } else { 0.0f32 };
+        let l_soo = if(lane < nwarps) { gpu_ld_shared_f32(SMEM_WD + loff) } else { 0.0f32 };
+        let l_stt = if(lane < nwarps) { gpu_ld_shared_f32(SMEM_WE + loff) } else { 0.0f32 };
+        let l_sot = if(lane < nwarps) { gpu_ld_shared_f32(SMEM_WF + loff) } else { 0.0f32 };
+        let r_pk  = warp_reduce_sum_u32(l_vc);
+        let r_so  = FastF32 { val: warp_reduce_sum_f32(l_so) };
+        let r_st  = FastF32 { val: warp_reduce_sum_f32(l_st) };
+        let r_soo = FastF32 { val: warp_reduce_sum_f32(l_soo) };
+        let r_stt = FastF32 { val: warp_reduce_sum_f32(l_stt) };
+        let r_sot = FastF32 { val: warp_reduce_sum_f32(l_sot) };
         when(lane == 0u32) {
             vc_total = int_and(r_pk, 65535u32);
             inv_match = int_shr(r_pk, 16u32);
             let inv = if(vc_total > 0u32) { FastF32 { val: 1.0f32 } / FastF32 { val: gpu_f32_from_u32(vc_total) } } else { FastF32 { val: 0.0f32 } };
-            gpu_st_shared_f32(SMEM_MEANS, (FastF32 { val: r_so } * inv).val);
-            gpu_st_shared_f32(SMEM_MEANS + 4u32, (FastF32 { val: r_st } * inv).val)
+            let mo = r_so * inv;
+            let mt = r_st * inv;
+            let vo = (r_soo - r_so * mo).val;
+            let vt = (r_stt - r_st * mt).val;
+            let cov = (r_sot - r_so * mt).val;
+            let ok1 = vc_total > 1u32 and { gpu_is_valid_f32(vo) != 0u32 } and { gpu_is_valid_f32(vt) != 0u32 }
+                and { gpu_is_valid_f32(cov) != 0u32 } and { gpu_is_valid_f32(r_soo.val) != 0u32 } and { gpu_is_valid_f32(r_stt.val) != 0u32 };
+            let well = ok1 and { vo > (FastF32 { val: 1.0e-3f32 } * r_soo).val } and { vt > (FastF32 { val: 1.0e-3f32 } * r_stt).val }
+                and { vo > 1.0e-36f32 } and { vt > 1.0e-36f32 };
+            let r2_1p = if(well) { ((FastF32 { val: cov } / FastF32 { val: vo }) * (FastF32 { val: cov } / FastF32 { val: vt })).val } else { 2.0f32 };
+            let fast_done = (vc_total <= 1u32) or { well and { gpu_is_valid_f32(r2_1p) != 0u32 } and { r2_1p < 0.98f32 } };
+            if(fast_done) {
+                let u_raw = if(vc_total <= 1u32) { 1.0f32 } else { (FastF32 { val: 1.0f32 } - FastF32 { val: r2_1p }).val };
+                let sc = gpu_corr_score_from_u(u_raw, vc_total, inv_match, n_exps);
+                gpu_st_global_u32(rewards_ptr, org as u64, sc as u32);
+                gpu_st_shared_u32(SMEM_MEANS + 20u32, 0u32)
+            } else {
+                gpu_st_shared_f32(SMEM_MEANS, mo.val);
+                gpu_st_shared_f32(SMEM_MEANS + 4u32, mt.val);
+                gpu_st_shared_u32(SMEM_MEANS + 20u32, 1u32)
+            }
         }
     };
     gpu_syncthreads();
 
-    let mean_o = FastF32 { val: gpu_ld_shared_f32(SMEM_MEANS) };
-    let mean_t = FastF32 { val: gpu_ld_shared_f32(SMEM_MEANS + 4u32) };
-    let dx = if(both_v != 0u32) { FastF32 { val: output } - mean_o } else { FastF32 { val: 0.0f32 } };
-    let dy = if(both_v != 0u32) { FastF32 { val: target } - mean_t } else { FastF32 { val: 0.0f32 } };
+    // Exact centered Pass 2 + Pass 3 SSE fallback ONLY for high-correlation (r^2 >= 0.98) or ill-conditioned organisms!
+    when(gpu_ld_shared_u32(SMEM_MEANS + 20u32) != 0u32) {
+        let mean_o = FastF32 { val: gpu_ld_shared_f32(SMEM_MEANS) };
+        let mean_t = FastF32 { val: gpu_ld_shared_f32(SMEM_MEANS + 4u32) };
+        let dx0 = if(bv0 != 0u32) { FastF32 { val: out0 } - mean_o } else { FastF32 { val: 0.0f32 } };
+        let dy0 = if(bv0 != 0u32) { FastF32 { val: tgt0 } - mean_t } else { FastF32 { val: 0.0f32 } };
+        let dx1 = if(bv1 != 0u32) { FastF32 { val: out1 } - mean_o } else { FastF32 { val: 0.0f32 } };
+        let dy1 = if(bv1 != 0u32) { FastF32 { val: tgt1 } - mean_t } else { FastF32 { val: 0.0f32 } };
 
-    let w_xy = warp_reduce_sum_f32((dx * dy).val);
-    let w_xx = warp_reduce_sum_f32((dx * dx).val);
-    let w_yy = warp_reduce_sum_f32((dy * dy).val);
-    when(lane == 0u32) {
-        let woff = int_shl(wid, 2u32);
-        gpu_st_shared_f32(SMEM_WA + woff, w_xy);
-        gpu_st_shared_f32(SMEM_WB + woff, w_xx);
-        gpu_st_shared_f32(SMEM_WC + woff, w_yy)
-    };
-    gpu_syncthreads();
-
-    let mut sxy = 0.0f32;
-    let mut sxx = 0.0f32;
-    let mut syy = 0.0f32;
-    when(wid == 0u32) {
-        let loff = int_shl(lane, 2u32);
-        let l_xy = if(lane < nwarps) { gpu_ld_shared_f32(SMEM_WA + loff) } else { 0.0f32 };
-        let l_xx = if(lane < nwarps) { gpu_ld_shared_f32(SMEM_WB + loff) } else { 0.0f32 };
-        let l_yy = if(lane < nwarps) { gpu_ld_shared_f32(SMEM_WC + loff) } else { 0.0f32 };
-        sxy = warp_reduce_sum_f32(l_xy);
-        sxx = warp_reduce_sum_f32(l_xx);
-        syy = warp_reduce_sum_f32(l_yy);
+        let w_xy = warp_reduce_sum_f32((dx0 * dy0 + dx1 * dy1).val);
+        let w_xx = warp_reduce_sum_f32((dx0 * dx0 + dx1 * dx1).val);
+        let w_yy = warp_reduce_sum_f32((dy0 * dy0 + dy1 * dy1).val);
         when(lane == 0u32) {
-            let ok2 = sxx > 1.0e-36f32 and { syy > 1.0e-36f32 } and { gpu_is_valid_f32(sxy) != 0u32 } and { gpu_is_valid_f32(sxx) != 0u32 } and { gpu_is_valid_f32(syy) != 0u32 };
-            let sl_raw = if(ok2) { (FastF32 { val: sxy } / FastF32 { val: sxx }).val } else { 0.0f32 };
-            let sl = if(gpu_is_valid_f32(sl_raw) != 0u32) { sl_raw } else { 0.0f32 };
-            // Overflow/underflow-safe r^2 = (sxy / sxx) * (sxy / syy); run Pass-3 SSE only when r^2 > 0.99 or r^2 non-finite!
-            let r2_raw = if(ok2) { (FastF32 { val: sl } * (FastF32 { val: sxy } / FastF32 { val: syy })).val } else { 0.0f32 };
-            let r2_ok = gpu_is_valid_f32(r2_raw) != 0u32;
-            let need_sse = if(ok2 and { not(r2_ok) or { r2_raw > 0.99f32 } }) { 1u32 } else { 0u32 };
-            gpu_st_shared_f32(SMEM_MEANS + 8u32, sl);
-            gpu_st_shared_u32(SMEM_MEANS + 12u32, need_sse);
-            gpu_st_shared_f32(SMEM_MEANS + 16u32, if(r2_ok) { r2_raw } else { 0.0f32 })
-        }
-    };
-    gpu_syncthreads();
-
-    let need_sse = gpu_ld_shared_u32(SMEM_MEANS + 12u32);
-    let mut sse = 0.0f32;
-    when(need_sse != 0u32) {
-        let slope = FastF32 { val: gpu_ld_shared_f32(SMEM_MEANS + 8u32) };
-        let resid = if(both_v != 0u32) { (FastF32 { val: 0.0f32 } - slope).fma(dx, dy) } else { FastF32 { val: 0.0f32 } };
-        let w_sse = warp_reduce_sum_f32((resid * resid).val);
-        when(lane == 0u32) { gpu_st_shared_f32(SMEM_WA + int_shl(wid, 2u32), w_sse) };
-        gpu_syncthreads();
-        when(wid == 0u32) {
-            let l_sse = if(lane < nwarps) { gpu_ld_shared_f32(SMEM_WA + int_shl(lane, 2u32)) } else { 0.0f32 };
-            sse = warp_reduce_sum_f32(l_sse)
-        }
-    };
-
-    when(tid == 0u32) {
-        let ok = gpu_is_valid_f32(sxy) != 0u32 and { gpu_is_valid_f32(sxx) != 0u32 } and { gpu_is_valid_f32(syy) != 0u32 } and { need_sse == 0u32 or { gpu_is_valid_f32(sse) != 0u32 } };
-        let score: i32 = if(ok) {
-            let u_raw = if(sxx > 1.0e-36f32 and { syy > 1.0e-36f32 }) {
-                if(need_sse != 0u32) {
-                    (FastF32 { val: sse } / FastF32 { val: syy }).val
-                } else {
-                    (FastF32 { val: 1.0f32 } - FastF32 { val: gpu_ld_shared_f32(SMEM_MEANS + 16u32) }).val
-                }
-            } else { 1.0f32 };
-            let u = FastF32 { val: if(gpu_is_valid_f32(u_raw) != 0u32) { gpu_f32_min(1.0f32, gpu_f32_max(0.0f32, u_raw)) } else { 1.0f32 } };
-            let p1 = FastF32 { val: 4.0f32 } - u;
-            let p2 = (FastF32 { val: 0.0f32 } - u).fma(p1, FastF32 { val: 6.0f32 });
-            let p3 = (FastF32 { val: 0.0f32 } - u).fma(p2, FastF32 { val: 4.0f32 });
-            let delta = u * p3;
-            let max_v = MAX_SCORE * (vc_total as i32);
-            let deficit = gpu_f32_to_i32((FastF32 { val: 1000000.0f32 } * FastF32 { val: gpu_f32_from_u32(vc_total) }).fma(delta, FastF32 { val: 0.5f32 }).val);
-            let deficit_c = if(deficit < 0i32) { 0i32 } else if(deficit > max_v) { max_v } else { deficit };
-            let good_part = max_v - deficit_c;
-            let mism = (n_exps as i32) - (vc_total as i32) - (inv_match as i32);
-            good_part - MAX_SCORE * (mism - (inv_match as i32))
-        } else {
-            (0i32 - MAX_SCORE) * (n_exps as i32)
+            let woff = int_shl(wid, 2u32);
+            gpu_st_shared_f32(SMEM_WA + woff, w_xy);
+            gpu_st_shared_f32(SMEM_WB + woff, w_xx);
+            gpu_st_shared_f32(SMEM_WC + woff, w_yy)
         };
-        gpu_st_global_u32(rewards_ptr, org as u64, score as u32)
+        gpu_syncthreads();
+
+        let mut sxy = 0.0f32;
+        let mut sxx = 0.0f32;
+        let mut syy = 0.0f32;
+        when(wid == 0u32) {
+            let loff = int_shl(lane, 2u32);
+            let l_xy = if(lane < nwarps) { gpu_ld_shared_f32(SMEM_WA + loff) } else { 0.0f32 };
+            let l_xx = if(lane < nwarps) { gpu_ld_shared_f32(SMEM_WB + loff) } else { 0.0f32 };
+            let l_yy = if(lane < nwarps) { gpu_ld_shared_f32(SMEM_WC + loff) } else { 0.0f32 };
+            sxy = warp_reduce_sum_f32(l_xy);
+            sxx = warp_reduce_sum_f32(l_xx);
+            syy = warp_reduce_sum_f32(l_yy);
+            when(lane == 0u32) {
+                let ok2 = sxx > 1.0e-36f32 and { syy > 1.0e-36f32 } and { gpu_is_valid_f32(sxy) != 0u32 } and { gpu_is_valid_f32(sxx) != 0u32 } and { gpu_is_valid_f32(syy) != 0u32 };
+                let sl_raw = if(ok2) { (FastF32 { val: sxy } / FastF32 { val: sxx }).val } else { 0.0f32 };
+                let sl = if(gpu_is_valid_f32(sl_raw) != 0u32) { sl_raw } else { 0.0f32 };
+                let r2_raw = if(ok2) { (FastF32 { val: sl } * (FastF32 { val: sxy } / FastF32 { val: syy })).val } else { 0.0f32 };
+                let r2_ok = gpu_is_valid_f32(r2_raw) != 0u32;
+                let need_sse = if(ok2 and { not(r2_ok) or { r2_raw > 0.99f32 } }) { 1u32 } else { 0u32 };
+                gpu_st_shared_f32(SMEM_MEANS + 8u32, sl);
+                gpu_st_shared_u32(SMEM_MEANS + 12u32, need_sse);
+                gpu_st_shared_f32(SMEM_MEANS + 16u32, if(r2_ok) { r2_raw } else { 0.0f32 })
+            }
+        };
+        gpu_syncthreads();
+
+        let need_sse = gpu_ld_shared_u32(SMEM_MEANS + 12u32);
+        let mut sse = 0.0f32;
+        when(need_sse != 0u32) {
+            let slope = FastF32 { val: gpu_ld_shared_f32(SMEM_MEANS + 8u32) };
+            let r0 = if(bv0 != 0u32) { (FastF32 { val: 0.0f32 } - slope).fma(dx0, dy0) } else { FastF32 { val: 0.0f32 } };
+            let r1 = if(bv1 != 0u32) { (FastF32 { val: 0.0f32 } - slope).fma(dx1, dy1) } else { FastF32 { val: 0.0f32 } };
+            let w_sse = warp_reduce_sum_f32((r0 * r0 + r1 * r1).val);
+            when(lane == 0u32) { gpu_st_shared_f32(SMEM_WA + int_shl(wid, 2u32), w_sse) };
+            gpu_syncthreads();
+            when(wid == 0u32) {
+                let l_sse = if(lane < nwarps) { gpu_ld_shared_f32(SMEM_WA + int_shl(lane, 2u32)) } else { 0.0f32 };
+                sse = warp_reduce_sum_f32(l_sse)
+            }
+        };
+
+        when(tid == 0u32) {
+            let ok = gpu_is_valid_f32(sxy) != 0u32 and { gpu_is_valid_f32(sxx) != 0u32 } and { gpu_is_valid_f32(syy) != 0u32 } and { need_sse == 0u32 or { gpu_is_valid_f32(sse) != 0u32 } };
+            let score: i32 = if(ok) {
+                let u_raw = if(sxx > 1.0e-36f32 and { syy > 1.0e-36f32 }) {
+                    if(need_sse != 0u32) { (FastF32 { val: sse } / FastF32 { val: syy }).val }
+                    else { (FastF32 { val: 1.0f32 } - FastF32 { val: gpu_ld_shared_f32(SMEM_MEANS + 16u32) }).val }
+                } else { 1.0f32 };
+                gpu_corr_score_from_u(u_raw, vc_total, inv_match, n_exps)
+            } else {
+                (0i32 - MAX_SCORE) * (n_exps as i32)
+            };
+            gpu_st_global_u32(rewards_ptr, org as u64, score as u32)
+        }
     }
 }
 
 #[gpu_kernel]
-#[launch_bounds(512, 3)]
+#[launch_bounds(256, 4)]
 #[smem(2048)]
 #[fast_math]
 #[uniform]
@@ -1256,9 +1384,10 @@ pub fn beagle_eval_std_res(
 ) {
     let org = org_base + gpu_bid_x();
     let tid = gpu_tid_x();
+    let bdim = gpu_bdim_x();
     let lane = gpu_lane_id();
     let wid = gpu_warp_id();
-    let nwarps = int_shr(gpu_bdim_x() + 31u32, 5u32);
+    let nwarps = int_shr(bdim + 31u32, 5u32);
 
     let s0 = gpu_ld_global_u32(offsets_ptr, org as u64);
     let n_cmds = gpu_ld_global_u32(lens_ptr, org as u64);
@@ -1271,27 +1400,18 @@ pub fn beagle_eval_std_res(
     };
     gpu_syncthreads();
 
-    let output = gpu_eval_smem_vm(cmds_ptr, s0, n_cmds, inputs_ptr, tid, n_exps);
-    let target = gpu_ld_global_f32(targets_ptr, tid as u64);
-    let ov = gpu_is_valid_f32(output);
-    let tv = gpu_is_valid_f32(target);
+    let e0 = tid;
+    let e1_raw = tid + bdim;
+    let has1 = if(e1_raw < n_exps) { 1u32 } else { 0u32 };
+    let e1 = if(has1 != 0u32) { e1_raw } else { 0u32 };
 
-    let score: i32 = if(ov != 0u32 and { tv != 0u32 }) {
-        let ao = gpu_f32_abs(output);
-        let at = gpu_f32_abs(target);
-        let sm = FastF32 { val: gpu_f32_min(ao, at) };
-        let bg = FastF32 { val: gpu_f32_max(ao, at) };
-        let ratio = if(bg.val == 0.0f32) { FastF32 { val: 1.0f32 } } else { sm / bg };
-        let pen = if((FastF32 { val: output } * FastF32 { val: target }).val < 0.0f32) { FastF32 { val: 90909.0f32 } } else { FastF32 { val: 0.0f32 } };
-        let r = gpu_f32_to_i32(FastF32 { val: 1000000.0f32 }.fma(ratio, FastF32 { val: 0.5f32 } - pen).val);
-        if(r > MAX_SCORE) { MAX_SCORE } else { r }
-    } else if(ov != tv) {
-        0i32 - MAX_SCORE
-    } else {
-        MAX_SCORE
-    };
+    let (out0, out1) = gpu_eval_smem_vm2(cmds_ptr, s0, n_cmds, inputs_ptr, e0, e1, n_exps);
+    let tgt0 = gpu_ld_global_f32(targets_ptr, e0 as u64);
+    let tgt1 = gpu_ld_global_f32(targets_ptr, e1 as u64);
+    let sc0 = gpu_std_point_score(out0, tgt0);
+    let sc1 = if(has1 != 0u32) { gpu_std_point_score(out1, tgt1) } else { 0i32 };
 
-    let total = block_reduce_sum_u32(score as u32, lane, wid, nwarps, SMEM_WA);
+    let total = block_reduce_sum_u32((sc0 + sc1) as u32, lane, wid, nwarps, SMEM_WA);
     when(tid == 0u32) {
         gpu_st_global_u32(rewards_ptr, org as u64, total)
     }
@@ -2264,7 +2384,8 @@ pub fn gpu_score_colony_launch(pool: &GpuColonyPool, inputs: &Vec<f32>, targets:
                     dev.d_inputs.dptr, dev.d_targets.dptr, dev.d_scores.dptr,
                     n_inputs as u64, n_exps as u64, off as u64
                 ]);
-                match(func.launch_1d(chunk as u32, n_exps as u32, 0u32, &mut params)) { Ok(_) => (), Err(rc) => free_vec(&mut inputs_soa); return(Err(str_cat(("launch score: ", rc as i64))), @gpu_score_colony_launch) };
+                let bdim = (n_exps + 1) / 2;
+                match(func.launch_1d(chunk as u32, bdim as u32, 0u32, &mut params)) { Ok(_) => (), Err(rc) => free_vec(&mut inputs_soa); return(Err(str_cat(("launch score: ", rc as i64))), @gpu_score_colony_launch) };
                 off = off + chunk
             }
         }
