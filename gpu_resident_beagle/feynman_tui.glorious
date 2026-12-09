@@ -10,8 +10,8 @@
 
 use std::vec::{Vec};
 use std::host::{
-    run_host, print, args, monotonic, read_text, list_dir,
-    Console, Clock, FileRead, FileList, Process
+    run_host, print, args, read_text, list_dir,
+    Console, FileRead, FileList, Process
 };
 use std::process::{Command};
 
@@ -22,6 +22,13 @@ extern "C" {
     fn ioctl(fd: i32, req: u64, argp: usize) -> i32;
     fn poll(fds: usize, nfds: u64, timeout: i32) -> i32;
     fn read(fd: i32, buf: usize, count: usize) -> i64;
+    fn clock_gettime(clk_id: i32, tp: usize) -> i32;
+}
+
+fn fast_monotonic_ns() -> i64 {
+    let mut ts = [0i64; 2];
+    let _ = unsafe { clock_gettime(1i32, ptr_address(ptr_const(fixed_ptr(&ts)))) };
+    ts[0] * 1000000000i64 + ts[1]
 }
 
 const DEFAULT_OUT_DIR: &str = "/home/malek/Projects/beagle-glorious/gpu_resident_beagle/AppOutput";
@@ -1048,11 +1055,11 @@ fn main() {
 
             let mut scroll = 0usize;
             let mut last_data_ns = 0i64;
-            let mut last_gpu_ns = monotonic();
+            let mut last_gpu_ns = fast_monotonic_ns();
             let mut running = true;
 
             while({ running }) {
-                let now_ns = monotonic();
+                let now_ns = fast_monotonic_ns();
                 when(now_ns - last_data_ns >= 350000000i64) {
                     last_data_ns = now_ns;
                     match(read_text(res_path.as_str())) { Ok(t) => parse_results_txt(t.as_str(), &mut st), Err(_) => () };

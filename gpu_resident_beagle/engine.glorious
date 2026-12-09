@@ -6,7 +6,20 @@
 //     double-precision linear regression + 128-pt 0.1% validation, ResetAfterBirths, TUI + ESC pause menu.
 
 use std::vec::{Vec};
-use std::host::{Console, Clock, FileRead, FileWrite, FileChange, print, println, monotonic, now, make_dir, write_text};
+use std::host::{Console, FileRead, FileWrite, FileChange, print, println, make_dir, write_text};
+
+extern "C" {
+    fn clock_gettime(clk_id: i32, tp: usize) -> i32;
+}
+
+pub fn fast_clock_ns(clk_id: i32) -> i64 {
+    let mut ts = [0i64; 2];
+    let _ = unsafe { clock_gettime(clk_id, ptr_address(ptr_const(fixed_ptr(&ts)))) };
+    ts[0] * 1000000000i64 + ts[1]
+}
+
+pub fn fast_monotonic_ns() -> i64 { fast_clock_ns(1i32) }
+pub fn fast_now_ns() -> i64 { fast_clock_ns(0i32) }
 use crate::vm::{
     MAX_SCRIPT_LEN, MAX_SCORE, OP_ADD, OP_MUL,
     cmd_only, cmd_const, is_valid_f64, eval_commands_f64, fmt_f64, format_genome_inline, format_genome_latex
@@ -555,7 +568,7 @@ fn target_colony_size(spec: &ProblemSpec, g_rel: usize) -> usize {
     }
 }
 
-pub fn train_beagle(spec: &ProblemSpec, cfg: &RunConfig) -> Result<BestGenome, String> / {Console, Clock, FileRead, FileWrite, FileChange, Notify} {
+pub fn train_beagle(spec: &ProblemSpec, cfg: &RunConfig) -> Result<BestGenome, String> / {Console, FileRead, FileWrite, FileChange, Notify} {
     let ni = spec.labels.len();
     let n_exps = spec.experiments_per_gen;
     let op_tbl = build_op_table(&spec.allowed_ops, spec.n_adjunct);
@@ -569,8 +582,8 @@ pub fn train_beagle(spec: &ProblemSpec, cfg: &RunConfig) -> Result<BestGenome, S
     res
 }
 
-pub fn train_beagle_with_pool(spec: &ProblemSpec, cfg: &RunConfig, pool: &mut GpuColonyPool) -> Result<BestGenome, String> / {Console, Clock, FileRead, FileWrite, FileChange, Notify} {
-    let run_start_epoch = now() / 1000000000;
+pub fn train_beagle_with_pool(spec: &ProblemSpec, cfg: &RunConfig, pool: &mut GpuColonyPool) -> Result<BestGenome, String> / {Console, FileRead, FileWrite, FileChange, Notify} {
+    let run_start_epoch = fast_now_ns() / 1000000000;
     let save_log = not(cfg.log_dir.is_empty());
     let mut file_log = if(save_log) { String::with_capacity(16384) } else { String::new() };
     let n_cpu = os_available_parallelism();
@@ -611,7 +624,7 @@ pub fn train_beagle_with_pool(spec: &ProblemSpec, cfg: &RunConfig, pool: &mut Gp
     };
 
     // Build initial colony 100% ON GPU directly in VRAM!
-    let t_init0 = monotonic();
+    let t_init0 = fast_monotonic_ns();
     match(gpu_init_colony(pool, spec.initial_colony_size, cfg.seed, ni)) {
         Ok(_) => (),
         Err(e) =>
@@ -619,7 +632,7 @@ pub fn train_beagle_with_pool(spec: &ProblemSpec, cfg: &RunConfig, pool: &mut Gp
             tui_leave(term);
             return(Err(e), @train_beagle_with_pool)
     };
-    let init_ms = (monotonic() - t_init0) / 1000000;
+    let init_ms = (fast_monotonic_ns() - t_init0) / 1000000;
     let init_orgs = pool_total_orgs(&*pool);
     let init_cmds = pool_total_cmds(&*pool);
     when(not(cfg.quiet) and { not(term.active) }) {
@@ -629,7 +642,7 @@ pub fn train_beagle_with_pool(spec: &ProblemSpec, cfg: &RunConfig, pool: &mut Gp
         file_log.push_str(str_cat(("Created initial colony of ", init_orgs, " organisms (", init_cmds, " cmds) on GPU in ", init_ms, " ms\n")).as_str())
     };
 
-    let t_train0 = monotonic();
+    let t_train0 = fast_monotonic_ns();
     let mut paused_ns = 0i64;
     let mut last_log_ms = 0i64;
     let mut last_file_log_ms = 0i64;
@@ -650,7 +663,7 @@ pub fn train_beagle_with_pool(spec: &ProblemSpec, cfg: &RunConfig, pool: &mut Gp
     let mut best_val_cmds: Vec<u64> = Vec::new();
 
     while({ not(done) and { gen <= cfg.max_generations } }) {
-        let t_g0 = monotonic();
+        let t_g0 = fast_monotonic_ns();
         let gen_seed = int_wrapping_add(cfg.seed, int_wrapping_mul(gen as u64, 6364136223846793005u64));
         let (mut inputs, mut targets) = with_rng(gen_seed) { sample_experiments(spec, n_exps) };
 
@@ -661,7 +674,7 @@ pub fn train_beagle_with_pool(spec: &ProblemSpec, cfg: &RunConfig, pool: &mut Gp
         };
 
         // 1. Launch VRAM-resident GPU scoring asynchronously, and OVERLAP CPU HOF rescoring while GPU runs!
-        let t_gpu0 = monotonic();
+        let t_gpu0 = fast_monotonic_ns();
         match(gpu_score_colony_launch(pool, &inputs, &targets, ni, n_exps, spec.use_corr_fit)) {
             Ok(_) => (),
             Err(e) => err_msg = e; done = true
@@ -674,7 +687,7 @@ pub fn train_beagle_with_pool(spec: &ProblemSpec, cfg: &RunConfig, pool: &mut Gp
                 Err(e) => err_msg = e; done = true
             }
         };
-        let score_ms = (monotonic() - t_gpu0) / 1000000;
+        let score_ms = (fast_monotonic_ns() - t_gpu0) / 1000000;
 
         when(not(done)) {
             // Inject HOF elites into VRAM every 20 gens BEFORE Front 0 reduction (exact BEAGLE semantics!)
@@ -695,7 +708,7 @@ pub fn train_beagle_with_pool(spec: &ProblemSpec, cfg: &RunConfig, pool: &mut Gp
         };
 
         when(not(done)) {
-            let t_evo0 = monotonic();
+            let t_evo0 = fast_monotonic_ns();
             // 3. Lock-free GPU Front 0 + Best + Shortest Near-Perfect reduction (832 B D2H per GPU!)
             let near_perf = max_gen_score - 200000i32;
             let reds = match(gpu_reduce_front(&*pool, near_perf)) {
@@ -758,7 +771,7 @@ pub fn train_beagle_with_pool(spec: &ProblemSpec, cfg: &RunConfig, pool: &mut Gp
                             let h0 = &hof[0];
                             best_ever = BestGenome {
                                 cmds: clone(&h0.cmds), score: top_sc, recalc_count: top_rc,
-                                birth_found: total_births, time_ms: (monotonic() - t_train0) / 1000000, verified: false
+                                birth_found: total_births, time_ms: (fast_monotonic_ns() - t_train0) / 1000000, verified: false
                             }
                         }
                     };
@@ -813,7 +826,7 @@ pub fn train_beagle_with_pool(spec: &ProblemSpec, cfg: &RunConfig, pool: &mut Gp
                         force_reset = false;
                         if(do_reset) {
                             reset_count = reset_count + 1;
-                            let el_s = (monotonic() - t_init0 - paused_ns) / 1000000000;
+                            let el_s = (fast_monotonic_ns() - t_init0 - paused_ns) / 1000000000;
                             when(not(cfg.quiet) and { not(term.active) }) {
                                 on_log(str_cat((
                                     "[", el_s, "s] Resetting GPU colony fresh #", reset_count, " at gen ", gen,
@@ -984,10 +997,10 @@ pub fn train_beagle_with_pool(spec: &ProblemSpec, cfg: &RunConfig, pool: &mut Gp
                         }
                     };
 
-                    let gen_ms = (monotonic() - t_g0) / 1000000;
-                    let evo_ms = (monotonic() - t_evo0) / 1000000;
+                    let gen_ms = (fast_monotonic_ns() - t_g0) / 1000000;
+                    let evo_ms = (fast_monotonic_ns() - t_evo0) / 1000000;
                     let col_cnt = pool_total_orgs(&*pool);
-                    let elapsed_ms = (monotonic() - t_init0 - paused_ns) / 1000000;
+                    let elapsed_ms = (fast_monotonic_ns() - t_init0 - paused_ns) / 1000000;
                     if(term.active) {
                         when(gen <= 3 or { done } or { elapsed_ms - last_tui_ms >= 200i64 }) {
                             last_tui_ms = elapsed_ms;
@@ -1014,7 +1027,7 @@ pub fn train_beagle_with_pool(spec: &ProblemSpec, cfg: &RunConfig, pool: &mut Gp
                         if(key == 113i32 or { key == 81i32 }) {
                             done = true
                         } else when(key == 27i32 or { key == 112i32 } or { key == 80i32 }) {
-                            let t_pause0 = monotonic();
+                            let t_pause0 = fast_monotonic_ns();
                             tui_drain_input(&term);
                             tui_pause_raw(&term);
                             print(ansi_show_cursor());
@@ -1068,7 +1081,7 @@ pub fn train_beagle_with_pool(spec: &ProblemSpec, cfg: &RunConfig, pool: &mut Gp
                                     println("Invalid input. Choose Q, M, D, V, H, or R.\n")
                                 }
                             };
-                            paused_ns = paused_ns + (monotonic() - t_pause0);
+                            paused_ns = paused_ns + (fast_monotonic_ns() - t_pause0);
                             when(not(done)) {
                                 tui_resume_raw(&term);
                                 print(ansi_hide_cursor())
@@ -1138,7 +1151,7 @@ pub fn train_beagle_with_pool(spec: &ProblemSpec, cfg: &RunConfig, pool: &mut Gp
         (out_cmds, out_vp, 128usize)
     };
     free_vec(&mut best_val_cmds);
-    let tot_ms = (monotonic() - t_init0) / 1000000;
+    let tot_ms = (fast_monotonic_ns() - t_init0) / 1000000;
     best_ever.time_ms = tot_ms;
     let status_tag = if(best_ever.verified) { "VERIFIED" } else { "NOT-VERIFIED" };
     let inline_final = format_genome_inline(&final_cmds, &spec.labels);
