@@ -19,7 +19,7 @@ use std::num::{FastF32};
 use std::gpu::{
     gpu_tid_x, gpu_bid_x, gpu_bdim_x, gpu_gdim_x, gpu_lane_id, gpu_warp_id,
     gpu_syncthreads, gpu_syncwarp, warp_reduce_sum_f32, warp_reduce_sum_u32, gpu_shfl_idx_u32,
-    gpu_f32_exp2, gpu_f32_log2, gpu_f32_sin, gpu_f32_cos,
+    gpu_f32_exp2, gpu_f32_log2, gpu_f32_sin, gpu_f32_cos, gpu_f32_tanh, gpu_f32_rcp, gpu_f32_rsqrt,
     gpu_f32_max, gpu_f32_min, gpu_f32_abs, gpu_f32_from_u32,
     gpu_f32_to_i32, gpu_f32_bits, gpu_f32_from_bits,
     gpu_ld_global_f32, gpu_ld_global_u32, gpu_ld_global_u64,
@@ -80,13 +80,7 @@ fn gpu_ln_f32(x: FastF32) -> FastF32 {
 #[inline(always)]
 #[fast_math]
 fn gpu_tanh_f32(x: FastF32) -> FastF32 {
-    let ax = gpu_f32_abs(x.val);
-    if(ax > 9.0f32) {
-        if(x.val > 0.0f32) { FastF32 { val: 1.0f32 } } else { FastF32 { val: -1.0f32 } }
-    } else {
-        let e2 = gpu_exp_f32(x * FastF32 { val: 2.0f32 });
-        (e2 - FastF32 { val: 1.0f32 }) / (e2 + FastF32 { val: 1.0f32 })
-    }
+    FastF32 { val: gpu_f32_tanh(x.val) }
 }
 
 #[inline(always)]
@@ -101,22 +95,22 @@ fn gpu_atan_unit(z: FastF32) -> FastF32 {
 #[inline(always)]
 #[fast_math]
 fn gpu_atan_f32(x: FastF32) -> FastF32 {
-    let ax = FastF32 { val: gpu_f32_abs(x.val) };
-    let r = if(ax.val <= 1.0f32) { gpu_atan_unit(ax) }
-        else { FastF32 { val: 1.57079632679f32 } - gpu_atan_unit(FastF32 { val: 1.0f32 } / ax) };
-    if(x.val < 0.0f32) { FastF32 { val: 0.0f32 } - r } else { r }
+    let ax = gpu_f32_abs(x.val);
+    let big = ax > 1.0f32;
+    let z = FastF32 { val: if(big) { gpu_f32_rcp(ax) } else { ax } };
+    let p = gpu_atan_unit(z);
+    let r = if(big) { FastF32 { val: 1.57079632679f32 } - p } else { p };
+    let sign = int_and(gpu_f32_bits(x.val), 2147483648u32);
+    FastF32 { val: gpu_f32_from_bits(int_or(sign, gpu_f32_bits(r.val))) }
 }
 
 #[inline(always)]
 #[fast_math]
 fn gpu_asin_f32(x: FastF32) -> FastF32 {
     let ax = gpu_f32_abs(x.val);
-    if(ax > 1.0f32) { FastF32 { val: gpu_f32_from_bits(2143289344u32) } }
-    else {
-        let denom = FastF32 { val: gpu_f32_max(0.0f32, (FastF32::new(0.0f32) - x).fma(x, FastF32::new(1.0f32)).val) }.sqrt();
-        if(denom.val == 0.0f32) { if(x.val < 0.0f32) { FastF32 { val: -1.57079632679f32 } } else { FastF32 { val: 1.57079632679f32 } } }
-        else { gpu_atan_f32(x / denom) }
-    }
+    let one_m_x2 = gpu_f32_max(0.0f32, (FastF32 { val: 0.0f32 } - x).fma(x, FastF32 { val: 1.0f32 }).val);
+    let r = gpu_atan_f32(FastF32 { val: (x * FastF32 { val: gpu_f32_rsqrt(one_m_x2) }).val });
+    if(ax > 1.0f32) { FastF32 { val: gpu_f32_from_bits(2143289344u32) } } else { r }
 }
 
 #[inline(always)]
@@ -128,20 +122,9 @@ fn gpu_acos_f32(x: FastF32) -> FastF32 {
 #[inline(always)]
 #[fast_math]
 fn gpu_cbrt_f32(x: FastF32) -> FastF32 {
-    let bits = gpu_f32_bits(x.val);
-    let hx = int_and(bits, 2147483647u32);
-    if(hx == 0u32 or { hx >= 2139095040u32 }) { x }
-    else {
-        let sign = int_and(bits, 2147483648u32);
-        let two = FastF32 { val: 2.0f32 };
-        let ax = FastF32 { val: gpu_f32_from_bits(hx) };
-        let approx = FastF32 { val: gpu_f32_from_bits(hx / 3u32 + 709958130u32) };
-        let r1 = approx * approx * approx;
-        let t1 = (approx * two.fma(ax, r1)) / two.fma(r1, ax);
-        let r2 = t1 * t1 * t1;
-        let t2 = (t1 * two.fma(ax, r2)) / two.fma(r2, ax);
-        FastF32 { val: gpu_f32_from_bits(int_or(sign, gpu_f32_bits(t2.val))) }
-    }
+    let sign = int_and(gpu_f32_bits(x.val), 2147483648u32);
+    let mag = gpu_f32_exp2((FastF32 { val: gpu_f32_log2(gpu_f32_abs(x.val)) } * FastF32 { val: 0.3333333432674408f32 }).val);
+    FastF32 { val: gpu_f32_from_bits(int_or(sign, gpu_f32_bits(mag))) }
 }
 
 // Native 32-bit GPU PCG-RXS-M-XS PRNG: 100% single-cycle 32-bit IMAD on NVIDIA SMs (no emulated 64-bit mul!).
