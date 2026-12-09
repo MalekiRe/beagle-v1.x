@@ -303,7 +303,7 @@ struct EqRow {
     eq: usize,
     v: usize,
     r: usize,
-    tier: String,       // "SuperEasy", "Easy", "Medium", "Hard", "VeryHard", ""
+    tier: String,       // "SuperDuperEasy", "SuperEasy", "Easy", "Medium", "Hard", "VeryHard", ""
     not_solved: Bool,
     last_ms: i64,
     last_gens: i64,
@@ -318,6 +318,7 @@ struct SuiteState {
     best_s: String,
     tiers_s: String,
     took_s: String,
+    n_sde: usize,
     n_se: usize,
     n_ez: usize,
     n_md: usize,
@@ -381,12 +382,13 @@ fn empty_suite() -> SuiteState {
     SuiteState {
         eqs: eqs, typical_s: String::from("0/0"), best_s: String::from("0/0"),
         tiers_s: String::new(), took_s: String::from("00:00:00"),
-        n_se: 0, n_ez: 0, n_md: 0, n_hd: 0, n_vh: 0, n_fail: 0, n_done: 0
+        n_sde: 0, n_se: 0, n_ez: 0, n_md: 0, n_hd: 0, n_vh: 0, n_fail: 0, n_done: 0
     }
 }
 
 fn tier_short(t: &str) -> &'static str {
-    if(t == "SuperEasy") { "SE" }
+    if(t == "SuperDuperEasy") { "SD" }
+    else if(t == "SuperEasy") { "SE" }
     else if(t == "Easy") { "EZ" }
     else if(t == "Medium") { "MD" }
     else if(t == "Hard") { "HD" }
@@ -395,7 +397,8 @@ fn tier_short(t: &str) -> &'static str {
 }
 
 fn tier_color(t: &str) -> &'static str {
-    if(t == "SuperEasy") { C_CYAN }
+    if(t == "SuperDuperEasy") { C_WHT }
+    else if(t == "SuperEasy") { C_CYAN }
     else if(t == "Easy") { C_GRN }
     else if(t == "Medium") { C_YEL }
     else if(t == "Hard") { C_MAG }
@@ -406,7 +409,7 @@ fn tier_color(t: &str) -> &'static str {
 fn parse_results_txt(text: &str, st: &mut SuiteState) {
     let bs = text.as_bytes();
     let mut pos = 0usize;
-    st.n_se = 0; st.n_ez = 0; st.n_md = 0; st.n_hd = 0; st.n_vh = 0; st.n_fail = 0; st.n_done = 0;
+    st.n_sde = 0; st.n_se = 0; st.n_ez = 0; st.n_md = 0; st.n_hd = 0; st.n_vh = 0; st.n_fail = 0; st.n_done = 0;
     while({ pos < bs.len() }) {
         let mut end = pos;
         while({ end < bs.len() and { int(bs[end]) != 10 } }) { end = end + 1 };
@@ -436,7 +439,8 @@ fn parse_results_txt(text: &str, st: &mut SuiteState) {
                 let not_sol = raw_not_sol and { tier_str.as_str() == "VeryHard" } and { st.eqs[idx].r >= 10 };
                 st.eqs[idx].not_solved = not_sol;
                 when(st.eqs[idx].v > 0) {
-                    if(tier_str.as_str() == "SuperEasy") { st.n_se = st.n_se + 1 }
+                    if(tier_str.as_str() == "SuperDuperEasy") { st.n_sde = st.n_sde + 1 }
+                    else if(tier_str.as_str() == "SuperEasy") { st.n_se = st.n_se + 1 }
                     else if(tier_str.as_str() == "Easy") { st.n_ez = st.n_ez + 1 }
                     else if(tier_str.as_str() == "Medium") { st.n_md = st.n_md + 1 }
                     else if(tier_str.as_str() == "Hard") { st.n_hd = st.n_hd + 1 }
@@ -861,6 +865,7 @@ fn render_frame(
     lb_ansi(&mut h2, C_BOLD); lb_ansi(&mut h2, C_WHT);
     let tb = str_cat(("Typ ", st.typical_s.as_str(), " Best ", st.best_s.as_str(), " | "));
     lb_text(&mut h2, tb.as_str());
+    lb_ansi(&mut h2, C_WHT); lb_text(&mut h2, str_cat(("SD:", st.n_sde, " ")).as_str());
     lb_ansi(&mut h2, C_CYAN); lb_text(&mut h2, str_cat(("SE:", st.n_se, " ")).as_str());
     lb_ansi(&mut h2, C_GRN);  lb_text(&mut h2, str_cat(("EZ:", st.n_ez, " ")).as_str());
     lb_ansi(&mut h2, C_YEL);  lb_text(&mut h2, str_cat(("MD:", st.n_md, " ")).as_str());
