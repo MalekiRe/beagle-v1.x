@@ -28,7 +28,7 @@ pub mod engine;
 use std::vec::{Vec};
 use std::host::{
     run_host, println, eprintln, args, exit, now, monotonic,
-    make_dir, list_dir, remove_file, rename_path, write_text,
+    make_dir, list_dir, remove_file, rename_path, read_text, write_text,
     Console, Clock, FileRead, FileWrite, FileList, FileChange, FileRename
 };
 use genome::{build_op_table};
@@ -129,6 +129,65 @@ fn parse_eq_list(s: &str) -> Vec<usize> {
     out
 }
 
+fn tier_from_line(line: &str) -> usize {
+    if(line.contains("as SuperEasy")) { TIER_SUPER_EASY }
+    else if(line.contains("as VeryHard")) { TIER_VERY_HARD }
+    else if(line.contains("as Hard")) { TIER_HARD }
+    else if(line.contains("as Medium")) { TIER_MEDIUM }
+    else if(line.contains("as Easy")) { TIER_EASY }
+    else { TIER_NONE }
+}
+
+fn load_resume_state(
+    out_dir: &str,
+    validated: &mut Vec<usize>,
+    ran: &mut Vec<usize>,
+    ran_as: &mut Vec<usize>
+) -> i64 / {FileRead} {
+    let mut prior_ms = 0i64;
+    let txt = match(read_text(str_cat((out_dir, "/results.txt")).as_str())) { Ok(s) => s, Err(_) => return(0i64, @load_resume_state) };
+    let bs = txt.as_bytes();
+    let mut start = 0usize;
+    for_n(bs.len() + 1) { i =>
+        when(i == bs.len() or { bs[i] == 10u8 }) {
+            let line = txt.as_str().slice(start, i);
+            if(line.starts_with("Equation ")) {
+                let mut colon = 0usize;
+                let mut slash = 0usize;
+                let lb = line.as_bytes();
+                for_range(9, lb.len()) { j =>
+                    when(colon == 0 and { lb[j] == 58u8 }) { colon = j };
+                    when(colon > 0 and { slash == 0 } and { lb[j] == 47u8 }) { slash = j }
+                };
+                when(colon > 9 and { slash > colon }) {
+                    let eq = parse_usize_clean(line.slice(9, colon), 0);
+                    let mut end_r = slash + 1;
+                    while({ end_r < lb.len() and { lb[end_r] >= 48u8 } and { lb[end_r] <= 57u8 } }) { end_r = end_r + 1 };
+                    let v = parse_usize_clean(line.slice(colon + 1, slash), 0);
+                    let r = parse_usize_clean(line.slice(slash + 1, end_r), 0);
+                    let t = tier_from_line(line);
+                    when(eq >= 1 and { eq <= 100 }) {
+                        validated[eq - 1] = v; ran[eq - 1] = r; ran_as[eq - 1] = t
+                    }
+                }
+            } else when(line.starts_with("Took: ")) {
+                let rest = line.slice(6, line.len());
+                let rb = rest.as_bytes();
+                let (mut c1, mut c2) = (0usize, 0usize);
+                for_n(rb.len()) { j => when(rb[j] == 58u8) { if(c1 == 0) { c1 = j } else when(c2 == 0) { c2 = j } } };
+                when(c1 > 0 and { c2 > c1 }) {
+                    let hh = parse_usize_clean(rest.slice(0, c1), 0) as i64;
+                    let mm = parse_usize_clean(rest.slice(c1 + 1, c2), 0) as i64;
+                    let ss = parse_usize_clean(rest.slice(c2 + 1, rest.len()), 0) as i64;
+                    prior_ms = (hh * 3600i64 + mm * 60i64 + ss) * 1000i64
+                }
+            };
+            start = i + 1
+        }
+    };
+    prior_ms
+}
+
 fn prepare_app_output(dir: &str) / {FileList, FileChange} {
     match(list_dir(String::from(dir))) {
         Ok(names) =>
@@ -210,7 +269,7 @@ fn main() {
         let mut gpus: Vec<i32> = Vec::from_array([-1i32]); // default: all available CUDA GPUs
         let (mut runs_per_eq, mut colony_override, mut reset_births) = (10usize, 0usize, 600000000usize);
         let (mut super_easy_sec, mut easy_sec, mut med_sec, mut hard_sec, mut vhard_sec) = (10usize, 60usize, 240usize, 600usize, 1800usize);
-        let (mut use_corr, mut no_early_stop, mut no_esc_menu, mut force_tui) = (true, true, false, false);
+        let (mut use_corr, mut no_early_stop, mut no_esc_menu, mut force_tui, mut resume_mode) = (true, true, false, false, false);
         let mut base_seed = 0u64;
         let mut out_dir = String::from("AppOutput");
 
@@ -223,6 +282,7 @@ fn main() {
             else if(s == "earlystop" or { s == "--early-stop" }) { no_early_stop = false }
             else if(s == "noearlystop" or { s == "--no-early-stop" }) { no_early_stop = true }
             else if(s == "nosupereasy" or { s == "--no-super-easy" }) { super_easy_sec = 0 }
+            else if(s == "resume" or { s == "--resume" }) { resume_mode = true }
             else if(s == "stdfit") { use_corr = false }
             else if(s.starts_with("eq=")) { eq_list = parse_eq_list(raw.slice(3, raw.len())) }
             else if(s.starts_with("eqs=")) { eq_list = parse_eq_list(raw.slice(4, raw.len())) }
@@ -258,10 +318,19 @@ fn main() {
         let typical_need = (runs_per_eq + 1) / 2; // ceil(NumberOfRunsPerEq / 2)
 
         let start_epoch = now() / 1000000000;
-        let start_mono = monotonic();
+        let mut start_mono = monotonic();
         when(base_seed == 0u64) { base_seed = (start_epoch as u64) };
 
-        prepare_app_output(out_dir.as_str());
+        let mut validated = Vec::filled(100, 0usize);
+        let mut ran = Vec::filled(100, 0usize);
+        let mut ran_as = Vec::filled(100, TIER_NONE);
+        if(resume_mode) {
+            let _ = make_dir(clone(&out_dir));
+            let prior_ms = load_resume_state(out_dir.as_str(), &mut validated, &mut ran, &mut ran_as);
+            start_mono = start_mono - prior_ms * 1000000i64
+        } else {
+            prepare_app_output(out_dir.as_str())
+        };
 
         // Open ONE persistent VRAM-resident GPU pool for the entire Feynman-100 suite (zero CUDA teardown/realloc across trials!).
         let init_col = if(colony_override > 0) { colony_override } else { 5000000usize };
@@ -273,9 +342,6 @@ fn main() {
             Err(e) => eprintln(str_cat(("Failed to initialize GPU pool: ", e.as_str())).as_str()); exit(1i32)
         };
 
-        let mut validated = Vec::filled(100, 0usize);
-        let mut ran = Vec::filled(100, 0usize);
-        let mut ran_as = Vec::filled(100, TIER_NONE);
         let interactive = force_tui or { not(no_esc_menu) };
 
         println(str_cat((
@@ -296,6 +362,21 @@ fn main() {
 
             let mut run_i = 1usize;
             let mut eq_done = false;
+            when(resume_mode and { ran[idx] > 0 }) {
+                let t_prev = ran_as[idx];
+                let finished_typical = validated[idx] >= typical_need;
+                let finished_all = ran[idx] >= runs_per_eq;
+                let finished_best_hard = (t_prev == TIER_HARD or { t_prev == TIER_VERY_HARD })
+                    and { validated[idx] > 0 }
+                    and { (runs_per_eq - ran[idx]) < (typical_need - validated[idx]) };
+                if(finished_typical or { finished_all } or { finished_best_hard }) {
+                    eq_done = true
+                } else when(t_prev != TIER_NONE) {
+                    running_as = t_prev;
+                    run_i = ran[idx] + 1;
+                    println(str_cat(("Resuming Eq", eq, " at ", tier_name(running_as), " run ", run_i, "/", runs_per_eq, " (prior ", validated[idx], "/", ran[idx], ")")).as_str())
+                }
+            };
             while({ not(eq_done) and { run_i <= runs_per_eq } }) {
                 let stop_s = tier_stop_sec(running_as, super_easy_sec, easy_sec, med_sec, hard_sec, vhard_sec);
                 trial_seq = trial_seq + 1u64;
