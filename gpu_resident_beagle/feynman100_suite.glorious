@@ -269,7 +269,7 @@ fn main() {
         let mut hard_list: Vec<usize> = Vec::new();
         let mut vhard_list: Vec<usize> = Vec::new();
         let mut gpus: Vec<i32> = Vec::from_array([-1i32]); // default: all available CUDA GPUs
-        let (mut runs_per_eq, mut colony_override, mut reset_births) = (10usize, 0usize, 600000000usize);
+        let (mut runs_per_eq, mut colony_override, mut reset_births, mut vm_tier) = (10usize, 0usize, 600000000usize, 0usize);
         let (mut super_easy_sec, mut easy_sec, mut med_sec, mut hard_sec, mut vhard_sec) = (10usize, 60usize, 240usize, 600usize, 1800usize);
         let (mut use_corr, mut no_early_stop, mut no_esc_menu, mut force_tui, mut resume_mode) = (true, true, false, false, false);
         let mut base_seed = 0u64;
@@ -309,6 +309,8 @@ fn main() {
             else if(s.starts_with("--gpu=")) { gpus = parse_gpu_list(raw.slice(6, raw.len())) }
             else if(s.starts_with("--gpus=")) { gpus = parse_gpu_list(raw.slice(7, raw.len())) }
             else if(s.starts_with("outdir=")) { out_dir = String::from(raw.slice(7, raw.len())) }
+            else if(s.starts_with("vmtier=")) { vm_tier = parse_usize_clean(raw.slice(7, raw.len()), 0) }
+            else if(s.starts_with("--vm-tier=")) { vm_tier = parse_usize_clean(raw.slice(10, raw.len()), 0) }
             else when(s.starts_with("seed=")) { base_seed = parse_usize_clean(raw.slice(5, raw.len()), 0) as u64 }
         };
 
@@ -408,7 +410,8 @@ fn main() {
                     interactive: interactive,
                     quiet: false,
                     no_early_stop: no_early_stop,
-                    log_dir: clone(&out_dir)
+                    log_dir: clone(&out_dir),
+                    vm_tier: vm_tier
                 };
                 let res = handle { train_beagle_with_pool(&spec, &cfg, &mut pool) }() {
                     r => r,

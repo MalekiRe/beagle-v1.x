@@ -118,7 +118,7 @@ fn main() {
     run_host({
         let a = match(args()) { Ok(v) => v, Err(_) => Vec::new() };
         let (mut problem_id, mut colony_override, mut stop_births, mut stop_sec, mut max_gen) = (1usize, 0usize, 0usize, 0usize, 1000000usize);
-        let (mut reset_births, mut log_every_sec) = (600000000usize, 0usize);
+        let (mut reset_births, mut log_every_sec, mut vm_tier) = (600000000usize, 0usize, 0usize);
         let (mut use_corr, mut test_only, mut quiet, mut no_esc_menu, mut force_tui, mut no_early_stop, mut seed) = (true, false, false, false, false, false, 1337u64);
         let mut log_dir = String::new();
         let mut gpus: Vec<i32> = Vec::from_array([-1i32]); // default: use all available CUDA GPUs
@@ -150,6 +150,8 @@ fn main() {
             else if(s.starts_with("gpus=")) { gpus = parse_gpu_list(raw.slice(5, raw.len())) }
             else if(s.starts_with("--gpu=")) { gpus = parse_gpu_list(raw.slice(6, raw.len())) }
             else if(s.starts_with("--gpus=")) { gpus = parse_gpu_list(raw.slice(7, raw.len())) }
+            else if(s.starts_with("vmtier=")) { vm_tier = parse_usize_clean(raw.slice(7, raw.len()), 0) }
+            else if(s.starts_with("--vm-tier=")) { vm_tier = parse_usize_clean(raw.slice(10, raw.len()), 0) }
             else when(s.starts_with("seed=")) { seed = parse_usize_clean(raw.slice(5, raw.len()), 1337) as u64 }
         };
         when(seed == 0u64) { seed = (monotonic() as u64) };
@@ -163,7 +165,7 @@ fn main() {
             let cfg = RunConfig {
                 stop_after_births: stop_births, stop_after_sec: stop_sec, max_generations: max_gen,
                 reset_after_births: reset_births, log_every_sec: log_every_sec, seed: seed, gpus: gpus,
-                interactive: interactive, quiet: quiet, no_early_stop: no_early_stop, log_dir: log_dir
+                interactive: interactive, quiet: quiet, no_early_stop: no_early_stop, log_dir: log_dir, vm_tier: vm_tier
             };
             let res = handle { train_beagle(&spec, &cfg) }() {
                 r => r,

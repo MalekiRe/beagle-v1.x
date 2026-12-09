@@ -54,7 +54,8 @@ pub struct RunConfig {
     pub interactive: Bool,
     pub quiet: Bool,
     pub no_early_stop: Bool,
-    pub log_dir: String
+    pub log_dir: String,
+    pub vm_tier: usize
 }
 
 fn push_2d(out: &mut String, v: i64) {
@@ -580,6 +581,7 @@ pub fn train_beagle_with_pool(spec: &ProblemSpec, cfg: &RunConfig, pool: &mut Gp
     let adapt_thresh = (max_gen_score / 100i32) * 95i32;
 
     let op_tbl = build_op_table(&spec.allowed_ops, spec.n_adjunct);
+    pool.vm_tier = cfg.vm_tier;
     match(gpu_pool_update_optbl(pool, &op_tbl)) {
         Ok(_) => (),
         Err(e) => return(Err(e), @train_beagle_with_pool)
@@ -660,7 +662,7 @@ pub fn train_beagle_with_pool(spec: &ProblemSpec, cfg: &RunConfig, pool: &mut Gp
 
         // 1. Launch VRAM-resident GPU scoring asynchronously, and OVERLAP CPU HOF rescoring while GPU runs!
         let t_gpu0 = monotonic();
-        match(gpu_score_colony_launch(&*pool, &inputs, &targets, ni, n_exps, spec.use_corr_fit)) {
+        match(gpu_score_colony_launch(pool, &inputs, &targets, ni, n_exps, spec.use_corr_fit)) {
             Ok(_) => (),
             Err(e) => err_msg = e; done = true
         };
