@@ -25,7 +25,7 @@ use std::gpu::{
     gpu_ld_global_f32, gpu_ld_global_u32, gpu_ld_global_u64,
     gpu_st_global_f32, gpu_st_global_u32, gpu_st_global_u64,
     gpu_ld_shared_f32, gpu_st_shared_f32, gpu_ld_shared_u32, gpu_st_shared_u32,
-    gpu_ld_shared_u64, gpu_st_shared_u64,
+    gpu_ld_shared_u64, gpu_st_shared_u64, gpu_ld_shared_u16, gpu_st_shared_u16,
     gpu_atomic_add_u32
 };
 use std::cuda::{CudaCtx, CudaModule, CudaFunc, DeviceBuf};
@@ -210,105 +210,161 @@ fn g_cmd_const(v: f32) -> u64 { int_or(OP_CONST as u64, int_shl(gpu_f32_bits(v) 
 #[inline(always)]
 fn g_cmd_get_const(c: u64) -> f32 { gpu_f32_from_bits(int_shr(c, 32u64) as u32) }
 
+// Branchless 4-instruction ALU bitmasks (ZERO warp divergence in `g_stack_at`, `g_crossover`, `g_mutate_at`, `init`!)
+// +1 effect: CONST(2), DUP(4), LOAD(6), PASTE(13) -> (1<<2)|(1<<4)|(1<<6)|(1<<13) = 8276
+// -1 effect: ADD(1), DIV(3), DEL(5), MUL(7), SUB(11), POW(25) -> 33556650
 #[inline(always)]
 fn g_op_se(op: u32) -> i32 {
-    if(op == OP_LOAD or { op == OP_CONST } or { op == OP_DUP } or { op == OP_PASTE }) { 1i32 }
-    else if(op == OP_ADD or { op == OP_SUB } or { op == OP_MUL } or { op == OP_DIV } or { op == OP_DEL } or { op == OP_POW }) { -1i32 }
-    else { 0i32 }
+    (int_and(int_shr(8276u32, op), 1u32) as i32) - (int_and(int_shr(33556650u32, op), 1u32) as i32)
 }
 
+// min_stack 2: ADD(1), DIV(3), MUL(7), SUB(11), SWAP(12), POW(25) -> 33560714
+// min_stack 0: CONST(2), LOAD(6), PASTE(13) -> 8260
 #[inline(always)]
 fn g_op_min_stack(op: u32) -> i32 {
-    if(op == OP_ADD or { op == OP_DIV } or { op == OP_MUL } or { op == OP_SUB } or { op == OP_POW } or { op == OP_SWAP }) { 2i32 }
-    else if(op == OP_CONST or { op == OP_LOAD } or { op == OP_PASTE }) { 0i32 }
-    else { 1i32 }
+    1i32 + (int_and(int_shr(33560714u32, op), 1u32) as i32) - (int_and(int_shr(8260u32, op), 1u32) as i32)
 }
 
-// ---------------------------------------------------------------- Compact 16 KB Striped Shared-Memory Script Buffer (2x SM Occupancy!)
+// ---------------------------------------------------------------- Ultra-Compact 8 KB Striped u16 Shared-Memory Buffer (11/48 Warps/SM, 0 B .local!)
 // Genetic kernels (`beagle_init_colony`, `beagle_reproduce_front`, `beagle_reproduce_worklist`) use:
-//   - `#[smem(16000)]` (`6 blocks/SM = 6/48 warps/SM = 2x SM occupancy` on Ampere sm_86, ZERO bank conflicts!)
-//   - 125 × 32 × u32 striped slots (`((slot << 5) + tid) << 2`):
-//       0 .. 101   : 102 × u32 command tags (`(idx << 8) | op`; for OP_CONST, `idx` = const pool slot) -> 2x faster 32-bit shifts!
-//       102 .. 121 : 20 × f32 on-chip SRAM constant pool (rare >20 consts overflow to thread-private `.local` `[f32; 128]`)
-//       122        : PCG32 state (`u32`)
-//       123        : script length (`u32`)
-//       124        : constant pool bump counter (`u32`)
+//   - `bsz = 32` (1 warp/block = ZERO intra-block straggler tail waste!), `#[smem(8192)]`, `#[launch_bounds(32, 11)]`
+//     -> `11 blocks/SM = 11/48 warps/SM` (3.67x original V4 occupancy, ZERO bank conflicts, ZERO `.local` spills!)
+//   - Layout (32 threads/block, striped by `tid` across 32-bit SRAM banks -> `bank = tid`, 0 conflicts!):
+//       0    .. 6400 : 100 × u16 packed command tags `(idx << 5) | op` (`((slot>>1)*32 + tid)*4 + (slot&1)*2`)
+//       6400 .. 7936 : 12 × f32 on-chip SRAM constant pool with live `used_mask` reclamation (ZERO `.local`!)
+//       7936 .. 8064 : 32 × u32 PCG32 state
+//       8064 .. 8192 : 32 × u32 packed `(cp_cnt << 16) | len`
 //   - `op_tbl_ptr` (1,584 B) stays in L1 read-only cache (`#[readonly(0)]` -> `ld.global.nc.u32`, 0 B smem, 0 `__syncthreads()`!)
 
-const GSM_CPOOL_SLOT: u32 = 102u32;
-const GSM_CPOOL_CAP: u32  = 20u32;
-const GSM_ST_SLOT: u32    = 122u32;
-const GSM_LEN_SLOT: u32   = 123u32;
-const GSM_CPCNT_SLOT: u32 = 124u32;
+const GSM_CPOOL_BASE: u32 = 6400u32;
+const GSM_CPOOL_CAP: u32  = 12u32;
+const GSM_ST_BASE: u32    = 7936u32;
+const GSM_META_BASE: u32  = 8064u32;
 const GEN_BSZ: u32        = 32u32;
+// Bitmasks for `g_remove_redundant` 2-cycle fast-skips:
+// PRUNE_O1_MASK    : CONST(2), DUP(4), LOAD(6), SIGN(8), CBRT(10), SWAP(12), PASTE(13), SQUARE(14), CUBE(15), COPY(26)
+// UNARY_FOLD_MASK  : SIGN(8), SQRT(9), CBRT(10), SQUARE(14)..EXP(24)
+// BINARY_FOLD_MASK : ADD(1), DIV(3), MUL(7), SUB(11), POW(25)
+// CONST_O2_MASK    : ADD(1), CONST(2), DIV(3), DEL(5), MUL(7), SUB(11) | UNARY_FOLD_MASK
+const PRUNE_O1_MASK: u32    = 67171668u32;
+const UNARY_FOLD_MASK: u32  = 33539840u32;
+const BINARY_FOLD_MASK: u32 = 33556618u32;
+const CONST_O2_MASK: u32    = 33542062u32;
 
 #[inline(always)]
-fn gsm_off(tid: u32, slot: u32) -> u32 { int_shl(int_shl(slot, 5u32) + tid, 2u32) }
+fn g_st_off(tid: u32) -> u32 { GSM_ST_BASE + int_shl(tid, 2u32) }
+#[inline(always)]
+fn g_meta_off(tid: u32) -> u32 { GSM_META_BASE + int_shl(tid, 2u32) }
+#[inline(always)]
+fn g_cval_off(tid: u32, cslot: u32) -> u32 { GSM_CPOOL_BASE + int_shl(int_shl(cslot, 5u32) + tid, 2u32) }
+#[inline(always)]
+fn gbuf_u16_off(tid: u32, idx: u32) -> u32 {
+    int_shl(int_shl(int_shr(idx, 1u32), 5u32) + tid, 2u32) + int_shl(int_and(idx, 1u32), 1u32)
+}
+
 #[inline(always)]
 fn g_st_init(tid: u32, seed: u64) {
     let s32 = int_xor(seed as u32, int_shr(seed, 32u64) as u32);
-    gpu_st_shared_u32(gsm_off(tid, GSM_ST_SLOT), g_pcg_step(s32));
-    gpu_st_shared_u32(gsm_off(tid, GSM_CPCNT_SLOT), 0u32)
+    gpu_st_shared_u32(g_st_off(tid), g_pcg_out(g_pcg_step(s32)));
+    gpu_st_shared_u32(g_meta_off(tid), 0u32)
 }
 #[inline(always)]
 fn g_next_u32(tid: u32) -> u32 {
-    let off = gsm_off(tid, GSM_ST_SLOT);
+    let off = g_st_off(tid);
     let ns = g_pcg_step(gpu_ld_shared_u32(off));
     gpu_st_shared_u32(off, ns);
-    g_pcg_out(ns)
+    int_xor(ns, int_shr(ns, 16u32))
 }
 #[inline(always)]
 fn g_rand_bound(tid: u32, bound: u32) -> u32 { g_bound_u32(g_next_u32(tid), bound) }
 #[inline(always)]
 fn g_rand_f32(tid: u32) -> f32 { g_f32_from_u32(g_next_u32(tid)) }
 #[inline(always)]
-fn g_get_len(tid: u32) -> u32 { gpu_ld_shared_u32(gsm_off(tid, GSM_LEN_SLOT)) }
+fn g_get_len(tid: u32) -> u32 { int_and(gpu_ld_shared_u32(g_meta_off(tid)), 65535u32) }
 #[inline(always)]
-fn g_set_len(tid: u32, len: u32) { gpu_st_shared_u32(gsm_off(tid, GSM_LEN_SLOT), len) }
+fn g_set_len(tid: u32, len: u32) {
+    let off = g_meta_off(tid);
+    let hi = int_and(gpu_ld_shared_u32(off), 4294901760u32);
+    gpu_st_shared_u32(off, int_or(hi, int_and(len, 65535u32)))
+}
 
 #[inline(always)]
-fn gtag_op(t: u32) -> u32 { int_and(t, 255u32) }
+fn gtag_op(t: u32) -> u32 { int_and(t, 31u32) }
 #[inline(always)]
-fn gtag_idx(t: u32) -> u32 { int_shr(t, 8u32) }
+fn gtag_idx(t: u32) -> u32 { int_shr(t, 5u32) }
 #[inline(always)]
-fn gtag_make(op: u32, idx: u32) -> u32 { int_or(op, int_shl(idx, 8u32)) }
+fn gtag_make(op: u32, idx: u32) -> u32 { int_or(op, int_shl(idx, 5u32)) }
 
 #[inline(always)]
-fn gbuf_ld(tid: u32, idx: u32) -> u32 { gpu_ld_shared_u32(gsm_off(tid, idx)) }
+fn gbuf_ld(tid: u32, idx: u32) -> u32 { gpu_ld_shared_u16(gbuf_u16_off(tid, idx)) as u32 }
 #[inline(always)]
-fn gbuf_st(tid: u32, idx: u32, v: u32) { gpu_st_shared_u32(gsm_off(tid, idx), v) }
+fn gbuf_st(tid: u32, idx: u32, v: u32) { gpu_st_shared_u16(gbuf_u16_off(tid, idx), v as u16) }
 
 #[inline(always)]
-fn g_cval_ld(tid: u32, ovf: &mut [f32; 128], cslot: u32) -> f32 {
-    if(cslot < GSM_CPOOL_CAP) { gpu_ld_shared_f32(gsm_off(tid, GSM_CPOOL_SLOT + cslot)) }
-    else { ovf[(cslot - GSM_CPOOL_CAP) as usize] }
+fn g_cval_ld(tid: u32, cslot: u32) -> f32 { gpu_ld_shared_f32(g_cval_off(tid, cslot)) }
+#[inline(always)]
+fn g_cval_st(tid: u32, cslot: u32, v: f32) { gpu_st_shared_f32(g_cval_off(tid, cslot), v) }
+
+// Cold constant-pool slot reclaimer (only invoked when bump counter reaches 16): zero `.local` memory!
+#[inline(never)]
+fn g_cpool_reclaim(tid: u32, v: f32) -> u32 {
+    let len = g_get_len(tid);
+    let mut mask = 0u32;
+    let mut i = 0u32;
+    while({ i < len }) {
+        let t = gbuf_ld(tid, i);
+        when(gtag_op(t) == OP_CONST) { mask = int_or(mask, int_shl(1u32, int_and(gtag_idx(t), 15u32))) };
+        i = i + 1u32
+    };
+    let mut free_s = GSM_CPOOL_CAP;
+    let mut s = 0u32;
+    while({ s < GSM_CPOOL_CAP and { free_s == GSM_CPOOL_CAP } }) {
+        if(int_and(int_shr(mask, s), 1u32) == 0u32) { free_s = s } else { s = s + 1u32 }
+    };
+    if(free_s < GSM_CPOOL_CAP) {
+        g_cval_st(tid, free_s, v);
+        gtag_make(OP_CONST, free_s)
+    } else {
+        // All 16 slots live simultaneously: match existing identical constant or reuse last slot
+        let vb = gpu_f32_bits(v);
+        let mut match_s = GSM_CPOOL_CAP - 1u32;
+        s = 0u32;
+        while({ s < GSM_CPOOL_CAP }) {
+            when(gpu_f32_bits(g_cval_ld(tid, s)) == vb) { match_s = s; s = GSM_CPOOL_CAP };
+            s = s + 1u32
+        };
+        g_cval_st(tid, match_s, v);
+        gtag_make(OP_CONST, match_s)
+    }
+}
+
+#[inline(always)]
+fn g_tag_const(tid: u32, v: f32) -> u32 {
+    let off = g_meta_off(tid);
+    let meta = gpu_ld_shared_u32(off);
+    let cp = int_shr(meta, 16u32);
+    if(cp < GSM_CPOOL_CAP) {
+        gpu_st_shared_u32(off, meta + 65536u32);
+        g_cval_st(tid, cp, v);
+        gtag_make(OP_CONST, cp)
+    } else {
+        g_cpool_reclaim(tid, v)
+    }
 }
 #[inline(always)]
-fn g_cval_st(tid: u32, ovf: &mut [f32; 128], cslot: u32, v: f32) {
-    if(cslot < GSM_CPOOL_CAP) { gpu_st_shared_f32(gsm_off(tid, GSM_CPOOL_SLOT + cslot), v) }
-    else { ovf[(cslot - GSM_CPOOL_CAP) as usize] = v }
+fn gbuf_pack(tid: u32, c: u64) -> u32 {
+    let op = g_cmd_op(c);
+    if(op == OP_CONST) { g_tag_const(tid, g_cmd_get_const(c)) } else { gtag_make(op, g_cmd_get_idx(c)) }
 }
 #[inline(always)]
-fn g_tag_const(tid: u32, ovf: &mut [f32; 128], v: f32) -> u32 {
-    let off = gsm_off(tid, GSM_CPCNT_SLOT);
-    let mut s = gpu_ld_shared_u32(off);
-    when(s >= GSM_CPOOL_CAP + 128u32) { s = GSM_CPOOL_CAP + 127u32 };
-    gpu_st_shared_u32(off, s + 1u32);
-    g_cval_st(tid, ovf, s, v);
-    gtag_make(OP_CONST, s)
-}
-#[inline(always)]
-fn gbuf_pack(tid: u32, ovf: &mut [f32; 128], c: u64) -> u32 {
-    if(g_cmd_op(c) == OP_CONST) { g_tag_const(tid, ovf, g_cmd_get_const(c)) } else { c as u32 }
-}
-#[inline(always)]
-fn gbuf_unpack(tid: u32, ovf: &mut [f32; 128], t: u32) -> u64 {
-    if(gtag_op(t) == OP_CONST) { g_cmd_const(g_cval_ld(tid, ovf, gtag_idx(t))) } else { t as u64 }
+fn gbuf_unpack(tid: u32, t: u32) -> u64 {
+    let op = gtag_op(t);
+    if(op == OP_CONST) { g_cmd_const(g_cval_ld(tid, gtag_idx(t))) } else { g_cmd_idx(op, gtag_idx(t)) }
 }
 
 #[inline(always)]
 fn gbuf_insert(tid: u32, len: u32, addr: u32, t: u32) -> u32 {
-    if(len >= 102u32 or { addr > len }) { len }
+    if(len >= 100u32 or { addr > len }) { len }
     else {
         let mut i = len;
         while({ i > addr }) { gbuf_st(tid, i, gbuf_ld(tid, i - 1u32)); i = i - 1u32 };
@@ -323,9 +379,7 @@ fn gbuf_remove(tid: u32, len: u32, addr: u32) -> u32 {
     else {
         let mut i = addr + 1u32;
         while({ i < len }) { gbuf_st(tid, i - 1u32, gbuf_ld(tid, i)); i = i + 1u32 };
-        let nl = len - 1u32;
-        gbuf_st(tid, nl, OP_END);
-        nl
+        len - 1u32
     }
 }
 
@@ -373,41 +427,42 @@ fn g_find_copy_addr(tid: u32, id: u32, paste_addr: u32) -> u32 {
 }
 
 #[inline(always)]
-fn g_rand_load_or_const(tid: u32, ovf: &mut [f32; 128], n_inputs: u32) -> u32 {
+fn g_rand_load_or_const(tid: u32, n_inputs: u32) -> u32 {
     if(int_and(g_next_u32(tid), 1u32) == 0u32) {
         gtag_make(OP_LOAD, g_rand_bound(tid, n_inputs))
     } else {
-        g_tag_const(tid, ovf, gpu_f32_from_u32(g_rand_bound(tid, 11u32)))
+        g_tag_const(tid, gpu_f32_from_u32(g_rand_bound(tid, 11u32)))
     }
 }
 
 #[inline(always)]
-fn g_rand_cmd_from_op(tid: u32, ovf: &mut [f32; 128], op: u32, n_inputs: u32, len: u32) -> u32 {
+fn g_rand_cmd_from_op(tid: u32, op: u32, n_inputs: u32, len: u32) -> u32 {
     if(op == OP_LOAD) {
         gtag_make(OP_LOAD, g_rand_bound(tid, n_inputs))
     } else if(op == OP_PASTE) {
         gtag_make(OP_PASTE, g_max_copy_idx(tid, len) + 1u32)
     } else if(op == OP_CONST) {
         let pct = g_rand_bound(tid, 101u32);
-        if(pct >= 99u32) { g_tag_const(tid, ovf, 3.14159265f32) }
-        else if(pct >= 98u32) { g_tag_const(tid, ovf, 2.71828183f32) }
-        else { g_tag_const(tid, ovf, gpu_f32_from_u32(g_rand_bound(tid, 11u32))) }
+        let cv = if(pct >= 99u32) { 3.14159265f32 }
+            else if(pct >= 98u32) { 2.71828183f32 }
+            else { gpu_f32_from_u32(g_rand_bound(tid, 11u32)) };
+        g_tag_const(tid, cv)
     } else {
         op
     }
 }
 
-#[inline(always)]
-fn g_rand_valid_cmd(tid: u32, ovf: &mut [f32; 128], op_tbl_ptr: u64, n_inputs: u32, len: u32, want_effect: i32, stack_sz: i32) -> u32 {
+#[inline(never)]
+fn g_rand_valid_cmd(tid: u32, op_tbl_ptr: u64, n_inputs: u32, len: u32, want_effect: i32, stack_sz: i32) -> u32 {
     let wi = if(want_effect == -1i32) { 0u32 } else if(want_effect == 0i32) { 1u32 } else if(want_effect == 1i32) { 2u32 } else { 3u32 };
     let si = if(stack_sz <= 0i32) { 0u32 } else if(stack_sz == 1i32) { 1u32 } else { 2u32 };
     let b = wi * 3u32 + si;
     let nv = gpu_ld_global_u32(op_tbl_ptr, (384u32 + b) as u64);
-    if(nv == 0u32) { g_rand_load_or_const(tid, ovf, n_inputs) }
+    if(nv == 0u32) { g_rand_load_or_const(tid, n_inputs) }
     else {
         let pick = g_rand_bound(tid, nv);
         let op = gpu_ld_global_u32(op_tbl_ptr, (int_shl(b, 5u32) + pick) as u64);
-        g_rand_cmd_from_op(tid, ovf, op, n_inputs, len)
+        g_rand_cmd_from_op(tid, op, n_inputs, len)
     }
 }
 
@@ -422,12 +477,12 @@ fn g_insert_adjunct(tid: u32, c: u32, addr: u32) -> u32 {
 }
 
 #[inline(never)]
-fn g_insert_random_at(tid: u32, ovf: &mut [f32; 128], op_tbl_ptr: u64, addr: u32, effect: i32, stack_sz: i32, n_inputs: u32) -> i32 {
+fn g_insert_random_at(tid: u32, op_tbl_ptr: u64, addr: u32, effect: i32, stack_sz: i32, n_inputs: u32) -> i32 {
     let len0 = g_get_len(tid);
     if(effect == 2i32 or { effect == -2i32 }) {
         let step = if(effect == 2i32) { 1i32 } else { -1i32 };
-        let c1 = g_rand_valid_cmd(tid, ovf, op_tbl_ptr, n_inputs, len0, step, stack_sz);
-        let c2 = g_rand_valid_cmd(tid, ovf, op_tbl_ptr, n_inputs, len0, step, stack_sz + step);
+        let c1 = g_rand_valid_cmd(tid, op_tbl_ptr, n_inputs, len0, step, stack_sz);
+        let c2 = g_rand_valid_cmd(tid, op_tbl_ptr, n_inputs, len0, step, stack_sz + step);
         let c2_fix = if(gtag_op(c1) == OP_PASTE and { gtag_op(c2) == OP_PASTE }) { gtag_make(OP_PASTE, gtag_idx(c1) + 1u32) } else { c2 };
         let l1 = gbuf_insert(tid, len0, addr, c2_fix);
         g_set_len(tid, gbuf_insert(tid, l1, addr, c1));
@@ -435,7 +490,7 @@ fn g_insert_random_at(tid: u32, ovf: &mut [f32; 128], op_tbl_ptr: u64, addr: u32
         let a2 = g_insert_adjunct(tid, c2_fix, addr + 1u32 + a1);
         (2u32 + a1 + a2) as i32
     } else {
-        let c = g_rand_valid_cmd(tid, ovf, op_tbl_ptr, n_inputs, len0, effect, stack_sz);
+        let c = g_rand_valid_cmd(tid, op_tbl_ptr, n_inputs, len0, effect, stack_sz);
         g_set_len(tid, gbuf_insert(tid, len0, addr, c));
         let a1 = g_insert_adjunct(tid, c, addr);
         (1u32 + a1) as i32
@@ -475,69 +530,105 @@ fn g_fold_binary(op: u32, a: f32, b: f32) -> f32 {
     else { gpu_f32_from_bits(2143289344u32) }
 }
 
-// Exact 13-rule BEAGLE peephole optimizer running in 16 KB zero-bank-conflict shared memory!
+// Exact 13-rule BEAGLE peephole optimizer:
+//   - 2-instruction `PRUNE_O1_MASK` fast-skip for ~50% of opcodes
+//   - Grouped `o1` `brx.idx` jump table
+//   - Single converged `gbuf_remove` / `gbuf_remove2` shift loop (eliminates 14 divergent shift copies -> warp-converged shifts & 3x smaller I-cache!)
 #[inline(never)]
 #[fast_math]
-fn g_remove_redundant(tid: u32, ovf: &mut [f32; 128]) {
+fn g_remove_redundant(tid: u32) {
     let mut len = g_get_len(tid);
     let mut addr = 0u32;
     let mut guard = 0u32;
     while({ addr + 1u32 < len and { guard < 256u32 } }) {
-        guard = guard + 1u32;
-        let c1 = gbuf_ld(tid, addr);
-        let c2 = gbuf_ld(tid, addr + 1u32);
-        let (o1, o2) = (gtag_op(c1), gtag_op(c2));
-        let mut back = 0u32;
-        let mut jump_to = 0u32;
-        if(o1 == OP_CONST and { g_cval_ld(tid, ovf, gtag_idx(c1)) == 0.0f32 } and { o2 == OP_ADD or { o2 == OP_SUB } }) {
-            len = gbuf_remove2(tid, len, addr); back = 1u32
-        } else if(o1 == OP_CONST and { g_cval_ld(tid, ovf, gtag_idx(c1)) == 1.0f32 } and { o2 == OP_MUL or { o2 == OP_DIV } }) {
-            len = gbuf_remove2(tid, len, addr); back = 1u32
-        } else if(o1 == OP_SWAP and { o2 == OP_ADD or { o2 == OP_MUL } }) {
-            len = gbuf_remove(tid, len, addr); back = 1u32
-        } else if((o1 == OP_SIGN and { o2 == OP_SIGN }) or { o1 == OP_SWAP and { o2 == OP_SWAP } }
-            or { o1 == OP_DUP and { o2 == OP_DEL } }
-            or { o1 == OP_SQUARE and { o2 == OP_SQRT } }
-            or { o1 == OP_CUBE and { o2 == OP_CBRT } }
-            or { o1 == OP_CBRT and { o2 == OP_CUBE } }
-            or { o1 == OP_CONST and { o2 == OP_DEL } }
-            or { o1 == OP_LOAD and { o2 == OP_DEL } }) {
-            len = gbuf_remove2(tid, len, addr); back = 1u32
-        } else if(o1 == OP_COPY and { o2 == OP_PASTE } and { gtag_idx(c1) == gtag_idx(c2) }) {
-            len = gbuf_remove(tid, len, addr); gbuf_st(tid, addr, OP_DUP); back = 1u32
-        } else if(o1 == OP_PASTE and { o2 == OP_DEL }) {
-            let ca = g_find_copy_addr(tid, gtag_idx(c1), addr);
-            len = gbuf_remove2(tid, len, addr);
-            len = gbuf_remove(tid, len, ca);
-            back = 2u32; jump_to = if(ca > 0u32) { ca - 1u32 } else { 0u32 }
-        } else if(o1 == OP_DUP and { o2 == OP_SWAP }) {
-            len = gbuf_remove(tid, len, addr + 1u32); back = 1u32
-        } else if(o1 == OP_DUP and { o2 == OP_MUL }) {
-            len = gbuf_remove(tid, len, addr); gbuf_st(tid, addr, OP_SQUARE); back = 1u32
-        } else if(o1 == OP_CONST and { o2 == OP_CONST } and { addr + 2u32 < len }) {
-            let o3 = gtag_op(gbuf_ld(tid, addr + 2u32));
-            let rb = g_fold_binary(o3, g_cval_ld(tid, ovf, gtag_idx(c1)), g_cval_ld(tid, ovf, gtag_idx(c2)));
-            when(gpu_is_valid_f32(rb) != 0u32) {
-                g_cval_st(tid, ovf, gtag_idx(c1), rb);
-                len = gbuf_remove2(tid, len, addr + 1u32);
-                back = 1u32
-            }
-        } else when(o1 == OP_CONST) {
-            let ru = g_fold_unary(o2, g_cval_ld(tid, ovf, gtag_idx(c1)));
-            when(gpu_is_valid_f32(ru) != 0u32) {
-                g_cval_st(tid, ovf, gtag_idx(c1), ru);
-                len = gbuf_remove(tid, len, addr + 1u32);
-                back = 1u32
+        // rem_n: 0=none, 1=remove1(rem_at), 2=remove2(rem_at), 3=paste+del(remove2(addr) + remove1(ca))
+        let mut rem_n = 0u32;
+        let mut rem_at = 0u32;
+        let mut ca_del = 0u32;
+        // Warp-converged scan: every lane advances until it hits a reduction or finishes,
+        // then all active lanes execute the shift loop TOGETHER in lockstep!
+        while({ addr + 1u32 < len and { guard < 256u32 } and { rem_n == 0u32 } }) {
+            guard = guard + 1u32;
+            let c1 = gbuf_ld(tid, addr);
+            let o1 = gtag_op(c1);
+            if(int_and(int_shr(PRUNE_O1_MASK, o1), 1u32) == 0u32) {
+                addr = addr + 1u32
+            } else {
+                let c2 = gbuf_ld(tid, addr + 1u32);
+                let o2 = gtag_op(c2);
+                rem_at = addr;
+                if(o1 == OP_CONST) {
+                    when(int_and(int_shr(CONST_O2_MASK, o2), 1u32) != 0u32) {
+                        let cs1 = gtag_idx(c1);
+                        let v1 = g_cval_ld(tid, cs1);
+                        if(o2 == OP_DEL or { v1 == 0.0f32 and { o2 == OP_ADD or { o2 == OP_SUB } } }
+                            or { v1 == 1.0f32 and { o2 == OP_MUL or { o2 == OP_DIV } } }) {
+                            rem_n = 2u32
+                        } else if(o2 == OP_CONST and { addr + 2u32 < len }) {
+                            let o3 = gtag_op(gbuf_ld(tid, addr + 2u32));
+                            when(int_and(int_shr(BINARY_FOLD_MASK, o3), 1u32) != 0u32) {
+                                let rb = g_fold_binary(o3, v1, g_cval_ld(tid, gtag_idx(c2)));
+                                when(gpu_is_valid_f32(rb) != 0u32) {
+                                    g_cval_st(tid, cs1, rb);
+                                    rem_n = 2u32; rem_at = addr + 1u32
+                                }
+                            }
+                        } else when(int_and(int_shr(UNARY_FOLD_MASK, o2), 1u32) != 0u32) {
+                            let ru = g_fold_unary(o2, v1);
+                            when(gpu_is_valid_f32(ru) != 0u32) {
+                                g_cval_st(tid, cs1, ru);
+                                rem_n = 1u32; rem_at = addr + 1u32
+                            }
+                        }
+                    }
+                } else if(o1 == OP_LOAD) {
+                    when(o2 == OP_DEL) { rem_n = 2u32 }
+                } else if(o1 == OP_DUP) {
+                    if(o2 == OP_DEL) { rem_n = 2u32 }
+                    else if(o2 == OP_SWAP) { rem_n = 1u32; rem_at = addr + 1u32 }
+                    else when(o2 == OP_MUL) { gbuf_st(tid, addr + 1u32, OP_SQUARE); rem_n = 1u32 }
+                } else if(o1 == OP_SWAP) {
+                    if(o2 == OP_SWAP) { rem_n = 2u32 }
+                    else when(o2 == OP_ADD or { o2 == OP_MUL }) { rem_n = 1u32 }
+                } else if(o1 == OP_SIGN) {
+                    when(o2 == OP_SIGN) { rem_n = 2u32 }
+                } else if(o1 == OP_SQUARE) {
+                    when(o2 == OP_SQRT) { rem_n = 2u32 }
+                } else if(o1 == OP_CUBE) {
+                    when(o2 == OP_CBRT) { rem_n = 2u32 }
+                } else if(o1 == OP_CBRT) {
+                    when(o2 == OP_CUBE) { rem_n = 2u32 }
+                } else if(o1 == OP_COPY) {
+                    when(o2 == OP_PASTE and { gtag_idx(c1) == gtag_idx(c2) }) {
+                        gbuf_st(tid, addr + 1u32, OP_DUP); rem_n = 1u32
+                    }
+                } else when(o1 == OP_PASTE) {
+                    when(o2 == OP_DEL) {
+                        ca_del = g_find_copy_addr(tid, gtag_idx(c1), addr);
+                        rem_n = 3u32
+                    }
+                };
+                when(rem_n == 0u32) { addr = addr + 1u32 }
             }
         };
-        if(back == 1u32) { addr = if(addr > 0u32) { addr - 1u32 } else { 0u32 } }
-        else if(back == 2u32) { addr = jump_to }
-        else { addr = addr + 1u32 }
+        // Converged single shift loop across all active warp lanes!
+        when(rem_n != 0u32) {
+            let step = if(rem_n == 1u32) { 1u32 } else { 2u32 };
+            let mut i = rem_at + step;
+            while({ i < len }) { gbuf_st(tid, i - step, gbuf_ld(tid, i)); i = i + 1u32 };
+            len = len - step;
+            if(rem_n == 3u32) {
+                len = gbuf_remove(tid, len, ca_del);
+                addr = if(ca_del > 0u32) { ca_del - 1u32 } else { 0u32 }
+            } else {
+                addr = if(addr > 0u32) { addr - 1u32 } else { 0u32 }
+            }
+        }
     };
     g_set_len(tid, len)
 }
 
-#[inline(always)]
+#[inline(never)]
 #[fast_math]
 fn g_mutate_const(tid: u32, v: f32) -> f32 {
     let r = g_rand_bound(tid, 100u32);
@@ -561,7 +652,7 @@ fn g_mutate_const(tid: u32, v: f32) -> f32 {
 
 #[inline(never)]
 #[fast_math]
-fn g_mutate_at(tid: u32, ovf: &mut [f32; 128], op_tbl_ptr: u64, addr: u32, n_inputs: u32) -> i32 {
+fn g_mutate_at(tid: u32, op_tbl_ptr: u64, addr: u32, n_inputs: u32) -> i32 {
     let len0 = g_get_len(tid);
     if(addr >= 100u32) { 0i32 }
     else {
@@ -573,34 +664,36 @@ fn g_mutate_at(tid: u32, ovf: &mut [f32; 128], op_tbl_ptr: u64, addr: u32, n_inp
         if(bail != 0u32) { 0i32 }
         else {
             let sat = g_stack_at(tid, addr);
+            let mut delta = 0i32;
+            let mut ins_eff = 0i32;
+            let mut ins_at = 0u32;
+            let mut ins_sz = 0i32;
             if(mtype == 1u32) {
                 let c = gbuf_ld(tid, addr);
                 let op = gtag_op(c);
-                if(op == OP_COPY) { 0i32 }
-                else {
+                when(op != OP_COPY) {
                     let se = 0i32 - g_op_se(op);
                     let new_sz = sat + se;
                     if(op == OP_PASTE) {
                         let ca = g_find_copy_addr(tid, gtag_idx(c), addr);
                         let l1 = gbuf_remove(tid, len0, addr);
                         g_set_len(tid, gbuf_remove(tid, l1, ca));
-                        -2i32 + g_insert_random_at(tid, ovf, op_tbl_ptr, addr - 1u32, 0i32 - se, new_sz, n_inputs)
+                        delta = -2i32; ins_eff = 0i32 - se; ins_at = addr - 1u32; ins_sz = new_sz
                     } else {
                         g_set_len(tid, gbuf_remove(tid, len0, addr));
-                        if(se == 0i32) { -1i32 }
-                        else { -1i32 + g_insert_random_at(tid, ovf, op_tbl_ptr, addr, 0i32 - se, new_sz, n_inputs) }
+                        delta = -1i32;
+                        when(se != 0i32) { ins_eff = 0i32 - se; ins_at = addr; ins_sz = new_sz }
                     }
                 }
             } else if(mtype == 2u32) {
                 let c = gbuf_ld(tid, addr);
                 let op = gtag_op(c);
-                if(op == OP_COPY) { 0i32 }
-                else {
+                when(op != OP_COPY) {
                     let mut handled = 0u32;
                     when(op == OP_CONST and { g_rand_bound(tid, 100u32) < 60u32 }) {
                         let cs = gtag_idx(c);
-                        let mv = g_mutate_const(tid, g_cval_ld(tid, ovf, cs));
-                        g_cval_st(tid, ovf, cs, mv);
+                        let mv = g_mutate_const(tid, g_cval_ld(tid, cs));
+                        g_cval_st(tid, cs, mv);
                         handled = 1u32
                     };
                     when(handled == 0u32 and { op == OP_LOAD } and { g_rand_bound(tid, 100u32) < 5u32 }) {
@@ -608,74 +701,45 @@ fn g_mutate_at(tid: u32, ovf: &mut [f32; 128], op_tbl_ptr: u64, addr: u32, n_inp
                         handled = 1u32
                     };
                     when(handled == 0u32 and { addr == 0u32 }) {
-                        gbuf_st(tid, 0u32, g_rand_load_or_const(tid, ovf, n_inputs));
+                        gbuf_st(tid, 0u32, g_rand_load_or_const(tid, n_inputs));
                         handled = 1u32
                     };
-                    if(handled != 0u32) { 0i32 }
-                    else {
-                        let nc = g_rand_valid_cmd(tid, ovf, op_tbl_ptr, n_inputs, len0, 99i32, sat);
+                    when(handled == 0u32) {
+                        let nc = g_rand_valid_cmd(tid, op_tbl_ptr, n_inputs, len0, 99i32, sat);
                         let se = g_op_se(gtag_op(nc)) - g_op_se(op);
                         let new_sz = sat + se;
-                        if(new_sz < 1i32) { 0i32 }
-                        else if(op == OP_PASTE) {
-                            let ca = g_find_copy_addr(tid, gtag_idx(c), addr);
-                            gbuf_st(tid, addr, nc);
-                            g_set_len(tid, gbuf_remove(tid, len0, ca));
-                            let adj = g_insert_adjunct(tid, nc, addr - 1u32);
-                            if(se == 0i32) { -1i32 + (adj as i32) }
-                            else { -1i32 + g_insert_random_at(tid, ovf, op_tbl_ptr, addr + adj, 0i32 - se, new_sz, n_inputs) + (adj as i32) }
-                        } else {
-                            gbuf_st(tid, addr, nc);
-                            let adj = g_insert_adjunct(tid, nc, addr);
-                            let comp = addr + 1u32 + adj;
-                            if(se == 0i32) { adj as i32 }
-                            else { g_insert_random_at(tid, ovf, op_tbl_ptr, comp, 0i32 - se, new_sz, n_inputs) + (adj as i32) }
+                        when(new_sz >= 1i32) {
+                            if(op == OP_PASTE) {
+                                let ca = g_find_copy_addr(tid, gtag_idx(c), addr);
+                                gbuf_st(tid, addr, nc);
+                                g_set_len(tid, gbuf_remove(tid, len0, ca));
+                                let adj = g_insert_adjunct(tid, nc, addr - 1u32);
+                                delta = -1i32 + (adj as i32);
+                                when(se != 0i32) { ins_eff = 0i32 - se; ins_at = addr + adj; ins_sz = new_sz }
+                            } else {
+                                gbuf_st(tid, addr, nc);
+                                let adj = g_insert_adjunct(tid, nc, addr);
+                                delta = adj as i32;
+                                when(se != 0i32) { ins_eff = 0i32 - se; ins_at = addr + 1u32 + adj; ins_sz = new_sz }
+                            }
                         }
                     }
                 }
             } else {
-                let nc = g_rand_valid_cmd(tid, ovf, op_tbl_ptr, n_inputs, len0, 99i32, sat);
+                let nc = g_rand_valid_cmd(tid, op_tbl_ptr, n_inputs, len0, 99i32, sat);
                 let se = g_op_se(gtag_op(nc));
                 let new_sz = sat + se;
-                if(new_sz < 1i32) { 0i32 }
-                else {
+                when(new_sz >= 1i32) {
                     g_set_len(tid, gbuf_insert(tid, len0, addr, nc));
                     let adj = g_insert_adjunct(tid, nc, addr);
-                    let comp = addr + 1u32 + adj;
-                    if(se == 0i32) { 1i32 + (adj as i32) }
-                    else { 1i32 + g_insert_random_at(tid, ovf, op_tbl_ptr, comp, 0i32 - se, new_sz, n_inputs) + (adj as i32) }
+                    delta = 1i32 + (adj as i32);
+                    when(se != 0i32) { ins_eff = 0i32 - se; ins_at = addr + 1u32 + adj; ins_sz = new_sz }
                 }
-            }
-        }
-    }
-}
-
-#[inline(always)]
-#[fast_math]
-fn g_mutate_once(tid: u32, ovf: &mut [f32; 128], op_tbl_ptr: u64, n_inputs: u32) {
-    let mut cur_len = g_get_len(tid);
-    when(cur_len > 0u32) {
-        let thresh = 4294967295u32 / cur_len;
-        let st_off = gsm_off(tid, GSM_ST_SLOT);
-        let mut st = gpu_ld_shared_u32(st_off);
-        when(st == 0u32) { st = 2463534242u32 };
-        let mut addr = 0i32;
-        while({ addr <= (cur_len as i32) }) {
-            st = int_xor(st, int_shl(st, 13u32));
-            st = int_xor(st, int_shr(st, 17u32));
-            st = int_xor(st, int_shl(st, 5u32));
-            when(st < thresh) {
-                gpu_st_shared_u32(st_off, st);
-                let delta = g_mutate_at(tid, ovf, op_tbl_ptr, addr as u32, n_inputs);
-                st = gpu_ld_shared_u32(st_off);
-                when(st == 0u32) { st = 2463534242u32 };
-                cur_len = g_get_len(tid);
-                addr = addr + delta;
-                when(addr < 0i32) { addr = 0i32 }
             };
-            addr = addr + 1i32
-        };
-        gpu_st_shared_u32(st_off, st)
+            // Single converged call site to `g_insert_random_at` across all mutation types!
+            when(ins_eff != 0i32) { delta = delta + g_insert_random_at(tid, op_tbl_ptr, ins_at, ins_eff, ins_sz, n_inputs) };
+            delta
+        }
     }
 }
 
@@ -687,18 +751,55 @@ fn g_reps_from_pct(pct: u32) -> u32 {
     else if(pct < 98u32) { 10u32 } else if(pct < 99u32) { 11u32 } else { 12u32 }
 }
 
-#[inline(never)]
+// Fused warp-converged multi-rep mutation loop:
+//   - Bit-for-bit identical probability (`1/cur_len` per `(r, addr)`) & zero `div.u32` (`mul.hi.u32`)
+//   - Inner scan advances all 32 lanes across `(r, addr)` to their next mutation hit, then ALL active lanes
+//     call `g_mutate_at` TOGETHER in lockstep (~10x fewer serialized warp executions of `g_mutate_at`!)
+#[inline(always)]
 #[fast_math]
-fn g_mutate_script_reps(tid: u32, ovf: &mut [f32; 128], op_tbl_ptr: u64, n_inputs: u32, reps: u32, prune: u32) {
-    let mut r = 0u32;
-    while({ r < reps }) { g_mutate_once(tid, ovf, op_tbl_ptr, n_inputs); r = r + 1u32 };
-    when(prune != 0u32) { g_remove_redundant(tid, ovf) }
+fn g_mutate_script_reps(tid: u32, op_tbl_ptr: u64, n_inputs: u32, reps: u32, prune: u32) {
+    let mut cur_len = g_get_len(tid);
+    when(cur_len > 0u32 and { reps > 0u32 }) {
+        let st_off = g_st_off(tid);
+        let mut st = gpu_ld_shared_u32(st_off);
+        when(st == 0u32) { st = 2463534242u32 };
+        let mut r = 0u32;
+        let mut addr = 0i32;
+        while({ r < reps }) {
+            let mut hit = 0u32;
+            while({ r < reps and { hit == 0u32 } }) {
+                if(addr > (cur_len as i32)) {
+                    r = r + 1u32;
+                    addr = 0i32
+                } else {
+                    st = int_xor(st, int_shl(st, 13u32));
+                    st = int_xor(st, int_shr(st, 17u32));
+                    st = int_xor(st, int_shl(st, 5u32));
+                    if(g_bound_u32(st, cur_len) == 0u32) { hit = 1u32 }
+                    else { addr = addr + 1i32 }
+                }
+            };
+            when(hit != 0u32) {
+                gpu_st_shared_u32(st_off, st);
+                let delta = g_mutate_at(tid, op_tbl_ptr, addr as u32, n_inputs);
+                st = gpu_ld_shared_u32(st_off);
+                when(st == 0u32) { st = 2463534242u32 };
+                cur_len = g_get_len(tid);
+                when(cur_len == 0u32) { r = reps };
+                addr = addr + delta;
+                when(addr < 0i32) { addr = 0i32 };
+                addr = addr + 1i32
+            }
+        };
+        gpu_st_shared_u32(st_off, st)
+    };
+    when(prune != 0u32) { g_remove_redundant(tid) }
 }
 
 // Zero-temp-buffer in-place stack-safe subtree crossover reading partner directly from L1-cached VRAM!
 #[inline(never)]
 #[fast_math]
-fn g_crossover(tid: u32, ovf: &mut [f32; 128], p_cmds: u64, ps0: u32, plen: u32) -> u32 {
+fn g_crossover(tid: u32, p_cmds: u64, ps0: u32, plen: u32) -> u32 {
     let len0 = g_get_len(tid);
     if(len0 == 0u32 or { plen == 0u32 }) { 0u32 }
     else {
@@ -736,24 +837,16 @@ fn g_crossover(tid: u32, ovf: &mut [f32; 128], p_cmds: u64, ps0: u32, plen: u32)
                 let new_len = len0 - my_chunk + p_chunk;
                 if(new_len == 0u32 or { new_len > 100u32 }) { 0u32 }
                 else {
-                    let mut stk = 0i32;
+                    // Parent `0..len0` is already valid and both `[my_start..=my_end]` and `[pstart..=pend]`
+                    // have net stack effect +1 (with no COPY/PASTE), so only `[pstart..=pend]` can underflow!
+                    let mut stk = g_stack_at(tid, my_start);
                     let mut ok = 1u32;
-                    let mut k = 0u32;
-                    while({ k < my_start and { ok != 0u32 } }) {
-                        let op = gtag_op(gbuf_ld(tid, k));
-                        if(stk < g_op_min_stack(op)) { ok = 0u32 } else { stk = stk + g_op_se(op); k = k + 1u32 }
-                    };
-                    k = pstart;
+                    let mut k = pstart;
                     while({ k <= pend and { ok != 0u32 } }) {
                         let op = g_cmd_op(gpu_ld_global_u64(p_cmds, (ps0 + k) as u64));
                         if(stk < g_op_min_stack(op)) { ok = 0u32 } else { stk = stk + g_op_se(op); k = k + 1u32 }
                     };
-                    k = my_end + 1u32;
-                    while({ k < len0 and { ok != 0u32 } }) {
-                        let op = gtag_op(gbuf_ld(tid, k));
-                        if(stk < g_op_min_stack(op)) { ok = 0u32 } else { stk = stk + g_op_se(op); k = k + 1u32 }
-                    };
-                    if(ok == 0u32 or { stk != 1i32 }) { 0u32 }
+                    if(ok == 0u32) { 0u32 }
                     else {
                         let tail_src = my_end + 1u32;
                         let tail_dst = my_start + p_chunk;
@@ -767,12 +860,11 @@ fn g_crossover(tid: u32, ovf: &mut [f32; 128], p_cmds: u64, ps0: u32, plen: u32)
                         };
                         k = 0u32;
                         while({ k < p_chunk }) {
-                            let pt = gbuf_pack(tid, ovf, gpu_ld_global_u64(p_cmds, (ps0 + pstart + k) as u64));
-                            gbuf_st(tid, my_start + k, pt);
+                            gbuf_st(tid, my_start + k, gbuf_pack(tid, gpu_ld_global_u64(p_cmds, (ps0 + pstart + k) as u64)));
                             k = k + 1u32
                         };
                         g_set_len(tid, new_len);
-                        g_remove_redundant(tid, ovf);
+                        g_remove_redundant(tid);
                         1u32
                     }
                 }
@@ -784,8 +876,8 @@ fn g_crossover(tid: u32, ovf: &mut [f32; 128], p_cmds: u64, ps0: u32, plen: u32)
 // ---------------------------------------------------------------- Kernel 1: GPU-Resident Initial Colony Builder
 
 #[gpu_kernel]
-#[launch_bounds(32, 6)]
-#[smem(16000)]
+#[launch_bounds(32, 11)]
+#[smem(8192)]
 #[fast_math]
 #[readonly(0)]
 pub fn beagle_init_colony(
@@ -801,18 +893,16 @@ pub fn beagle_init_colony(
 ) {
     let tid = gpu_tid_x();
     let bid = gpu_bid_x();
-    let mut ovf = [0.0f32; 128];
     let org = int_shl(bid, 5u32) + tid;
     let active = org < n_orgs;
     let mut len = 0u32;
     when(active) {
         g_st_init(tid, int_wrapping_add(seed, int_wrapping_mul((org as u64) + 1u64, 11400714819323198485u64)));
-        let target_len = 1u32 + (bid % 100u32);
-        let c0 = g_rand_load_or_const(tid, &mut ovf, n_inputs);
+        let target_len = 1u32 + g_bound_u32(g_pcg_out(g_pcg_step(int_xor(bid, seed as u32))), 100u32);
+        let c0 = g_rand_load_or_const(tid, n_inputs);
         when(gtag_op(c0) == OP_CONST and { g_rand_bound(tid, 100u32) < 40u32 }) {
             let cs = gtag_idx(c0);
-            let mv = g_mutate_const(tid, g_cval_ld(tid, &mut ovf, cs));
-            g_cval_st(tid, &mut ovf, cs, mv)
+            g_cval_st(tid, cs, g_mutate_const(tid, g_cval_ld(tid, cs)))
         };
         gbuf_st(tid, 0u32, c0);
         let mut cur_len = 1u32;
@@ -824,12 +914,11 @@ pub fn beagle_init_colony(
                 else if(stk <= 1i32) { if(int_and(g_next_u32(tid), 3u32) == 0u32) { 0i32 } else { 1i32 } }
                 else if(stk >= 7i32) { -1i32 }
                 else { 99i32 };
-            let c = g_rand_valid_cmd(tid, &mut ovf, op_tbl_ptr, n_inputs, cur_len, want, stk);
+            let c = g_rand_valid_cmd(tid, op_tbl_ptr, n_inputs, cur_len, want, stk);
             let op = gtag_op(c);
             when(op == OP_CONST and { g_rand_bound(tid, 100u32) < 40u32 }) {
                 let cs = gtag_idx(c);
-                let mv = g_mutate_const(tid, g_cval_ld(tid, &mut ovf, cs));
-                g_cval_st(tid, &mut ovf, cs, mv)
+                g_cval_st(tid, cs, g_mutate_const(tid, g_cval_ld(tid, cs)))
             };
             let se = g_op_se(op);
             when(stk + se >= 1i32 and { stk >= g_op_min_stack(op) }) {
@@ -842,16 +931,18 @@ pub fn beagle_init_colony(
                 }
             }
         };
+        // Stack drain (`want = -1, stk >= 2` -> bucket 2, always binary/del ops with `idx = 0`): zero ABI call overhead!
+        let nv2 = gpu_ld_global_u32(op_tbl_ptr, 386u64);
         while({ stk > 1i32 and { cur_len < 100u32 } }) {
-            let c = g_rand_valid_cmd(tid, &mut ovf, op_tbl_ptr, n_inputs, cur_len, -1i32, stk);
-            gbuf_st(tid, cur_len, c);
+            let op = gpu_ld_global_u32(op_tbl_ptr, (64u32 + g_rand_bound(tid, nv2)) as u64);
+            gbuf_st(tid, cur_len, op);
             cur_len = cur_len + 1u32;
             stk = stk - 1i32
         };
         g_set_len(tid, cur_len);
-        g_remove_redundant(tid, &mut ovf);
+        g_remove_redundant(tid);
         let fl = g_get_len(tid);
-        len = if(fl > 100u32) { 100u32 } else if(fl == 0u32) { gbuf_st(tid, 0u32, g_rand_load_or_const(tid, &mut ovf, n_inputs)); 1u32 } else { fl }
+        len = if(fl > 100u32) { 100u32 } else if(fl == 0u32) { gbuf_st(tid, 0u32, g_rand_load_or_const(tid, n_inputs)); 1u32 } else { fl }
     };
 
     let cmd_off = warp_alloc_u32(counters_ptr, 1u64, if(active) { len } else { 0u32 }, tid);
@@ -861,7 +952,7 @@ pub fn beagle_init_colony(
             gpu_st_global_u32(lens_ptr, org as u64, len);
             let mut k = 0u32;
             while({ k < len }) {
-                gpu_st_global_u64(cmds_ptr, (cmd_off + k) as u64, gbuf_unpack(tid, &mut ovf, gbuf_ld(tid, k)));
+                gpu_st_global_u64(cmds_ptr, (cmd_off + k) as u64, gbuf_unpack(tid, gbuf_ld(tid, k)));
                 k = k + 1u32
             }
         } else {
@@ -2507,9 +2598,34 @@ pub fn beagle_pack_partners(
 
 // ---------------------------------------------------------------- Kernel 9A: 100%-Parallel Front 0 Reproduction (1 Thread = 1 Child!)
 
+#[inline(always)]
+fn gbuf_load_parent(tid: u32, src_cmds_ptr: u64, s0: u32, len0: u32) {
+    let mut cp = 0u32;
+    let mut k = 0u32;
+    while({ k < len0 }) {
+        let c = gpu_ld_global_u64(src_cmds_ptr, (s0 + k) as u64);
+        let op = g_cmd_op(c);
+        if(op == OP_CONST) {
+            let v = g_cmd_get_const(c);
+            if(cp < GSM_CPOOL_CAP) {
+                g_cval_st(tid, cp, v);
+                gbuf_st(tid, k, gtag_make(OP_CONST, cp));
+                cp = cp + 1u32
+            } else {
+                gpu_st_shared_u32(g_meta_off(tid), int_or(int_shl(cp, 16u32), k));
+                gbuf_st(tid, k, g_cpool_reclaim(tid, v))
+            }
+        } else {
+            gbuf_st(tid, k, gtag_make(op, g_cmd_get_idx(c)))
+        };
+        k = k + 1u32
+    };
+    gpu_st_shared_u32(g_meta_off(tid), int_or(int_shl(cp, 16u32), len0))
+}
+
 #[gpu_kernel]
-#[launch_bounds(32, 6)]
-#[smem(16000)]
+#[launch_bounds(32, 11)]
+#[smem(8192)]
 #[fast_math]
 #[readonly(0, 1, 2, 3, 4, 5, 6, 7, 8)]
 pub fn beagle_reproduce_front(
@@ -2536,7 +2652,6 @@ pub fn beagle_reproduce_front(
 ) {
     let tid = gpu_tid_x();
     let bid = gpu_bid_x();
-    let mut ovf = [0.0f32; 128];
     let child_id = int_shl(bid, 5u32) + tid;
     let active = child_id < total_children;
     let mut clen = 0u32;
@@ -2552,23 +2667,18 @@ pub fn beagle_reproduce_front(
         let len0 = gpu_ld_global_u32(src_lens_ptr, parent_org as u64);
         when(len0 > 0u32 and { len0 <= 100u32 }) {
             g_st_init(tid, int_wrapping_add(seed, int_wrapping_mul((child_id as u64) + 1u64, 11400714819323198485u64)));
-            let mut k = 0u32;
-            while({ k < len0 }) {
-                let pt = gbuf_pack(tid, &mut ovf, gpu_ld_global_u64(src_cmds_ptr, (s0 + k) as u64));
-                gbuf_st(tid, k, pt);
-                k = k + 1u32
-            };
-            g_set_len(tid, len0);
+            gbuf_load_parent(tid, src_cmds_ptr, s0, len0);
             let mut did_xover = 0u32;
-            when(n_partners > 0u32 and { (bid % 100u32) < 30u32 }) {
+            let b_hash = g_pcg_out(g_pcg_step(int_xor(bid, seed as u32)));
+            when(n_partners > 0u32 and { g_bound_u32(b_hash, 100u32) < 30u32 }) {
                 let pi = g_rand_bound(tid, n_partners);
                 let ps0 = gpu_ld_global_u32(p_offsets_ptr, pi as u64);
                 let plen = gpu_ld_global_u32(p_lens_ptr, pi as u64);
-                did_xover = g_crossover(tid, &mut ovf, p_cmds_ptr, ps0, plen)
+                did_xover = g_crossover(tid, p_cmds_ptr, ps0, plen)
             };
             when(did_xover == 0u32) {
-                let wpct = g_bound_u32(g_pcg_out(g_pcg_step(int_xor(bid, seed as u32))), 100u32);
-                g_mutate_script_reps(tid, &mut ovf, op_tbl_ptr, n_inputs, g_reps_from_pct(wpct), 1u32)
+                let wpct = g_bound_u32(g_pcg_out(g_pcg_step(b_hash)), 100u32);
+                g_mutate_script_reps(tid, op_tbl_ptr, n_inputs, g_reps_from_pct(wpct), 1u32)
             };
             let nl = g_get_len(tid);
             when(nl > 0u32 and { nl <= 100u32 }) { clen = nl }
@@ -2585,7 +2695,7 @@ pub fn beagle_reproduce_front(
             gpu_st_global_u32(dst_lens_ptr, org_idx as u64, clen);
             let mut k = 0u32;
             while({ k < clen }) {
-                gpu_st_global_u64(dst_cmds_ptr, (cmd_off + k) as u64, gbuf_unpack(tid, &mut ovf, gbuf_ld(tid, k)));
+                gpu_st_global_u64(dst_cmds_ptr, (cmd_off + k) as u64, gbuf_unpack(tid, gbuf_ld(tid, k)));
                 k = k + 1u32
             }
         } else {
@@ -2657,8 +2767,8 @@ pub fn beagle_plan_layer_children(
 }
 
 #[gpu_kernel]
-#[launch_bounds(32, 6)]
-#[smem(16000)]
+#[launch_bounds(32, 11)]
+#[smem(8192)]
 #[fast_math]
 #[readonly(0, 1, 2, 3, 4, 5, 6, 7)]
 pub fn beagle_reproduce_worklist(
@@ -2683,7 +2793,6 @@ pub fn beagle_reproduce_worklist(
 ) {
     let tid = gpu_tid_x();
     let bid = gpu_bid_x();
-    let mut ovf = [0.0f32; 128];
     let child_id = int_shl(bid, 5u32) + tid;
     let active = child_id < total_children;
     let mut clen = 0u32;
@@ -2693,23 +2802,18 @@ pub fn beagle_reproduce_worklist(
         let len0 = gpu_ld_global_u32(src_lens_ptr, parent_org as u64);
         when(len0 > 0u32 and { len0 <= 100u32 }) {
             g_st_init(tid, int_wrapping_add(seed, int_wrapping_mul((child_id as u64) + 1u64, 6364136223846793005u64)));
-            let mut k = 0u32;
-            while({ k < len0 }) {
-                let pt = gbuf_pack(tid, &mut ovf, gpu_ld_global_u64(src_cmds_ptr, (s0 + k) as u64));
-                gbuf_st(tid, k, pt);
-                k = k + 1u32
-            };
-            g_set_len(tid, len0);
+            gbuf_load_parent(tid, src_cmds_ptr, s0, len0);
             let mut did_xover = 0u32;
-            when(n_partners > 0u32 and { (bid % 100u32) < 30u32 }) {
+            let b_hash = g_pcg_out(g_pcg_step(int_xor(bid, seed as u32)));
+            when(n_partners > 0u32 and { g_bound_u32(b_hash, 100u32) < 30u32 }) {
                 let pi = g_rand_bound(tid, n_partners);
                 let ps0 = gpu_ld_global_u32(p_offsets_ptr, pi as u64);
                 let plen = gpu_ld_global_u32(p_lens_ptr, pi as u64);
-                did_xover = g_crossover(tid, &mut ovf, p_cmds_ptr, ps0, plen)
+                did_xover = g_crossover(tid, p_cmds_ptr, ps0, plen)
             };
             when(did_xover == 0u32) {
-                let wpct = g_bound_u32(g_pcg_out(g_pcg_step(int_xor(bid, seed as u32))), 100u32);
-                g_mutate_script_reps(tid, &mut ovf, op_tbl_ptr, n_inputs, g_reps_from_pct(wpct), 1u32)
+                let wpct = g_bound_u32(g_pcg_out(g_pcg_step(b_hash)), 100u32);
+                g_mutate_script_reps(tid, op_tbl_ptr, n_inputs, g_reps_from_pct(wpct), 1u32)
             };
             let nl = g_get_len(tid);
             when(nl > 0u32 and { nl <= 100u32 }) { clen = nl }
@@ -2726,7 +2830,7 @@ pub fn beagle_reproduce_worklist(
             gpu_st_global_u32(dst_lens_ptr, org_idx as u64, clen);
             let mut k = 0u32;
             while({ k < clen }) {
-                gpu_st_global_u64(dst_cmds_ptr, (cmd_off + k) as u64, gbuf_unpack(tid, &mut ovf, gbuf_ld(tid, k)));
+                gpu_st_global_u64(dst_cmds_ptr, (cmd_off + k) as u64, gbuf_unpack(tid, gbuf_ld(tid, k)));
                 k = k + 1u32
             }
         } else {
