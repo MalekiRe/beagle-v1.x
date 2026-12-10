@@ -79,8 +79,8 @@ pub fn splitmix_step(s: &mut u64) -> u64 {
 }
 
 #[inline(always)]
-pub fn with_rng<T, F, e: EffectRow>(seed: u64, body: F) -> T / {| e}
-    where F: Fn<(), Output = T, Effects = {Rng | e}>
+pub fn with_rng<T, F, e: EffectRow>(seed: u64, body: F) -> T / e
+    where F: Fn<(), Output = T, Effects = Rng + e>
 {
     let mut st = seed;
     handle { body() }() {
@@ -137,9 +137,6 @@ pub fn colony_push_script(col: &mut Colony, buf: &[u64; 104], len: usize) {
 }
 
 pub fn free_vec<T>(v: &mut Vec<T>) {
-    when(Vec::capacity(&*v) > 0) {
-        unsafe { mem_free(ptr_mut_address(Vec::as_mut_ptr(&*v))) }
-    };
     *v = Vec::new()
 }
 

@@ -23,7 +23,7 @@ pub fn fast_monotonic_ns() -> i64 { fast_clock_ns(1i32) }
 pub fn fast_now_ns() -> i64 { fast_clock_ns(0i32) }
 use crate::vm::{
     MAX_SCRIPT_LEN, MAX_SCORE, OP_ADD, OP_MUL,
-    cmd_only, cmd_const, is_valid_f64, eval_commands_f64, fmt_f64, format_genome_inline, format_genome_latex
+    cmd_only, cmd_const, is_valid_f64, eval_commands_f64, eval_commands_f64_batch, fmt_f64, format_genome_inline, format_genome_latex
 };
 use crate::genome::{
     Rng, OpTable, build_op_table, free_vec,
@@ -34,8 +34,11 @@ use crate::gpu::{
     u32_to_i32_bits,
     GpuColonyPool, ReduceOut,
     open_gpu_colony_pool, gpu_pool_update_optbl, close_gpu_colony_pool, pool_total_orgs, pool_total_cmds,
-    gpu_init_colony, gpu_score_colony_launch, gpu_score_colony_sync, gpu_reduce_front, gpu_extract_pair, gpu_inject_hof,
-    gpu_sample_meta, gpu_count_layers, gpu_prepare_partners, gpu_reproduce
+    gpu_init_colony, gpu_score_colony_launch, gpu_score_colony_sync, gpu_reduce_front,
+    gpu_reduce_and_sample_launch, gpu_reduce_and_sample_sync,
+    gpu_extract_pair, gpu_extract_pair_launch, gpu_extract_pair_download, gpu_inject_hof,
+    gpu_sample_meta, gpu_count_layers, gpu_count_layers_launch, gpu_count_layers_sync, gpu_prepare_partners,
+    gpu_reproduce, gpu_reproduce_launch, gpu_reproduce_sync
 };
 use crate::problems::{ProblemSpec, sample_experiments};
 use crate::tui::{
@@ -213,13 +216,15 @@ fn abs_f64(x: f64) -> f64 { if(x >= 0.0) { x } else { 0.0 - x } }
 
 fn score_script_cpu(cmds: &Vec<u64>, inputs: &Vec<f32>, targets: &Vec<f32>, n_inputs: usize, n_exps: usize, use_corr: Bool) -> i32 {
     when(cmds.len() == 0 or { n_exps == 0 }) { return((0i32 - MAX_SCORE) * (n_exps as i32), @score_script_cpu) };
+    let mut outs: Vec<f64> = Vec::with_capacity(n_exps);
+    eval_commands_f64_batch(inputs, n_inputs, n_exps, cmds, &mut outs);
     if(use_corr) {
         let mut xs: Vec<f64> = Vec::with_capacity(n_exps);
         let mut ys: Vec<f64> = Vec::with_capacity(n_exps);
         let (mut sx, mut sy) = (0.0, 0.0);
         let (mut vc, mut inv_m) = (0usize, 0usize);
         for_n(n_exps) { i =>
-            let ox = eval_commands_f64(inputs, i * n_inputs, cmds, 0, cmds.len());
+            let ox = outs[i];
             let oy = targets[i] as f64;
             let (ov, tv) = (is_valid_f64(ox), is_valid_f64(oy));
             if(ov and { tv }) {
@@ -229,6 +234,7 @@ fn score_script_cpu(cmds: &Vec<u64>, inputs: &Vec<f32>, targets: &Vec<f32>, n_in
                 inv_m = inv_m + 1
             }
         };
+        free_vec(&mut outs);
         let mism = (n_exps as i32) - (vc as i32) - (inv_m as i32);
         when(vc < 2) { free_vec(&mut xs); free_vec(&mut ys); return(0i32 - MAX_SCORE * (mism - (inv_m as i32)), @score_script_cpu) };
         let (mx, my) = (sx / f64(int(vc)), sy / f64(int(vc)));
@@ -258,7 +264,7 @@ fn score_script_cpu(cmds: &Vec<u64>, inputs: &Vec<f32>, targets: &Vec<f32>, n_in
     } else {
         let mut total = 0i32;
         for_n(n_exps) { i =>
-            let ox = eval_commands_f64(inputs, i * n_inputs, cmds, 0, cmds.len());
+            let ox = outs[i];
             let oy = targets[i] as f64;
             let (ov, tv) = (is_valid_f64(ox), is_valid_f64(oy));
             let s = if(ov and { tv }) {
@@ -271,6 +277,7 @@ fn score_script_cpu(cmds: &Vec<u64>, inputs: &Vec<f32>, targets: &Vec<f32>, n_in
             } else if(ov != tv) { 0i32 - MAX_SCORE } else { MAX_SCORE };
             total = total + s
         };
+        free_vec(&mut outs);
         total
     }
 }
@@ -291,17 +298,20 @@ fn append_affine_cmds(base: &Vec<u64>, scale: f64, offset: f64, mean_x: f64) -> 
 }
 
 fn fit_linear_regression_full(cmds: &Vec<u64>, inputs: &Vec<f32>, targets: &Vec<f32>, n_inputs: usize, n_exps: usize) -> (f64, f64, f64) {
+    let mut outs: Vec<f64> = Vec::with_capacity(n_exps);
+    eval_commands_f64_batch(inputs, n_inputs, n_exps, cmds, &mut outs);
     let mut xs: Vec<f64> = Vec::with_capacity(n_exps);
     let mut ys: Vec<f64> = Vec::with_capacity(n_exps);
     let (mut sx, mut sy) = (0.0, 0.0);
     for_n(n_exps) { i =>
-        let ox = eval_commands_f64(inputs, i * n_inputs, cmds, 0, cmds.len());
+        let ox = outs[i];
         let oy = targets[i] as f64;
         when(is_valid_f64(ox) and { is_valid_f64(oy) }) {
             Vec::push(&mut xs, ox); Vec::push(&mut ys, oy);
             sx = sx + ox; sy = sy + oy
         }
     };
+    free_vec(&mut outs);
     let m = xs.len();
     when(m < 2) { free_vec(&mut xs); free_vec(&mut ys); return((1.0, 0.0, 1.0), @fit_linear_regression_full) };
     let (mx, my) = (sx / f64(int(m)), sy / f64(int(m)));
@@ -489,10 +499,10 @@ fn apply_adaptive_learning(
     let (mut adapt_in, mut adapt_tgt) = with_rng(seed) { sample_experiments(spec, ADAPT_SAMPLE_SIZE) };
     let m = adapt_tgt.len();
     let mut raw_vals: Vec<f64> = Vec::with_capacity(m);
+    eval_commands_f64_batch(&adapt_in, ni, m, best_raw, &mut raw_vals);
     let (mut sx, mut sy, mut n_valid) = (0.0, 0.0, 0usize);
     for_n(m) { i =>
-        let r = eval_commands_f64(&adapt_in, i * ni, best_raw, 0, best_raw.len());
-        Vec::push(&mut raw_vals, r);
+        let r = raw_vals[i];
         let t = adapt_tgt[i] as f64;
         when(is_valid_f64(r) and { is_valid_f64(t) }) {
             sx = sx + r; sy = sy + t; n_valid = n_valid + 1
@@ -662,59 +672,95 @@ pub fn train_beagle_with_pool(spec: &ProblemSpec, cfg: &RunConfig, pool: &mut Gp
     let mut verified_cmds: Vec<u64> = Vec::new();
     let mut best_val_pass = 0usize;
     let mut best_val_cmds: Vec<u64> = Vec::new();
+    let mut last_ver_g: Vec<u64> = Vec::new();
+    let mut last_ver_s: Vec<u64> = Vec::new();
+    let mut last_ver_h: Vec<u64> = Vec::new();
+    let mut inputs: Vec<f32> = Vec::new();
+    let mut targets: Vec<f32> = Vec::new();
+    let mut has_next_exps = false;
 
     while({ not(done) and { gen <= cfg.max_generations } }) {
         let t_g0 = fast_monotonic_ns();
         let gen_seed = int_wrapping_add(cfg.seed, int_wrapping_mul(gen as u64, 6364136223846793005u64));
-        let (mut inputs, mut targets) = with_rng(gen_seed) { sample_experiments(spec, n_exps) };
-
-        // Exact Noblis Adaptive Learning (CPU, tiny 4096-pt batch on 1 organism)
-        when(hof.len() > 0 and { hof[0].avg_score > adapt_thresh }) {
-            let h0 = &hof[0];
-            apply_adaptive_learning(spec, &h0.cmds, &mut inputs, &mut targets, int_wrapping_add(gen_seed, 31337u64))
+        when(not(has_next_exps)) {
+            free_vec(&mut inputs); free_vec(&mut targets);
+            let (ni_v, nt_v) = with_rng(gen_seed) { sample_experiments(spec, n_exps) };
+            inputs = ni_v; targets = nt_v;
+            // Exact Noblis Adaptive Learning (CPU, tiny 4096-pt batch on 1 organism)
+            when(hof.len() > 0 and { hof[0].avg_score > adapt_thresh }) {
+                let h0 = &hof[0];
+                apply_adaptive_learning(spec, &h0.cmds, &mut inputs, &mut targets, int_wrapping_add(gen_seed, 31337u64))
+            }
         };
+        has_next_exps = false;
 
-        // 1. Launch VRAM-resident GPU scoring asynchronously, and OVERLAP CPU HOF rescoring while GPU runs!
+        let near_perf = max_gen_score - 200000i32;
+        let per_g_samp = (TOTAL_SAMPLES_N + ng - 1) / ng;
+        let samp_seed = int_wrapping_add(gen_seed, 777u64);
+        let do_hof_inj = hof.len() > 0 and { (gen % 20) == 0 };
+
+        // 1. Launch VRAM-resident GPU scoring (+ fused Front 0 reduction + sampling on 19/20 gens!),
+        //    and OVERLAP CPU HOF rescoring while GPU runs!
         let t_gpu0 = fast_monotonic_ns();
         match(gpu_score_colony_launch(pool, &inputs, &targets, ni, n_exps, spec.use_corr_fit)) {
             Ok(_) => (),
             Err(e) => err_msg = e; done = true
         };
-        when(not(done)) {
-            // 2. Re-score & sort Hall-of-Fame elites on CPU (<= 16 scripts) IN PARALLEL with GPU scoring (0ms wall-clock!)
-            hof_rescore_and_sort(&mut hof, &inputs, &targets, ni, n_exps, spec.use_corr_fit);
-            match(gpu_score_colony_sync(&*pool)) {
+        let mut reds: Vec<ReduceOut> = Vec::new();
+        let mut samples: Vec<Vec<u32>> = Vec::new();
+        when(not(done) and { not(do_hof_inj) }) {
+            match(gpu_reduce_and_sample_launch(&*pool, near_perf, samp_seed, per_g_samp)) {
                 Ok(_) => (),
                 Err(e) => err_msg = e; done = true
             }
         };
+        when(not(done)) {
+            // 2. Re-score & sort Hall-of-Fame elites on CPU (<= 16 scripts) IN PARALLEL with GPU (0ms wall-clock!)
+            hof_rescore_and_sort(&mut hof, &inputs, &targets, ni, n_exps, spec.use_corr_fit);
+            if(do_hof_inj) {
+                match(gpu_score_colony_sync(&*pool)) {
+                    Ok(_) => (),
+                    Err(e) => err_msg = e; done = true
+                }
+            } else {
+                match(gpu_reduce_and_sample_sync(&*pool, per_g_samp)) {
+                    Ok((r, s)) => reds = r; samples = s,
+                    Err(e) => err_msg = e; done = true
+                }
+            }
+        };
         let score_ms = (fast_monotonic_ns() - t_gpu0) / 1000000;
 
-        when(not(done)) {
+        when(not(done) and { do_hof_inj }) {
             // Inject HOF elites into VRAM every 20 gens BEFORE Front 0 reduction (exact BEAGLE semantics!)
-            when(hof.len() > 0 and { (gen % 20) == 0 }) {
-                let mut hscripts: Vec<Vec<u64>> = Vec::with_capacity(hof.len());
-                let mut hscores: Vec<i32> = Vec::with_capacity(hof.len());
-                for_n(hof.len()) { hi =>
-                    let h = &hof[hi];
-                    Vec::push(&mut hscripts, clone(&h.cmds));
-                    Vec::push(&mut hscores, h.avg_score)
-                };
-                match(gpu_inject_hof(&mut pool.devs[0], &hscripts, &hscores)) {
-                    Ok(_) => (), Err(e) => err_msg = e; done = true
-                };
-                for_n(hscripts.len()) { hi => free_vec(&mut hscripts[hi]) };
-                free_vec(&mut hscripts); free_vec(&mut hscores)
-            }
+            let mut hscripts: Vec<Vec<u64>> = Vec::with_capacity(hof.len());
+            let mut hscores: Vec<i32> = Vec::with_capacity(hof.len());
+            for_n(hof.len()) { hi =>
+                let h = &hof[hi];
+                Vec::push(&mut hscripts, clone(&h.cmds));
+                Vec::push(&mut hscores, h.avg_score)
+            };
+            match(gpu_inject_hof(&mut pool.devs[0], &hscripts, &hscores)) {
+                Ok(_) => (), Err(e) => err_msg = e; done = true
+            };
+            for_n(hscripts.len()) { hi => free_vec(&mut hscripts[hi]) };
+            free_vec(&mut hscripts); free_vec(&mut hscores)
         };
 
         when(not(done)) {
             let t_evo0 = fast_monotonic_ns();
-            // 3. Lock-free GPU Front 0 + Best + Shortest Near-Perfect reduction (832 B D2H per GPU!)
-            let near_perf = max_gen_score - 200000i32;
-            let reds = match(gpu_reduce_front(&*pool, near_perf)) {
-                Ok(r) => r,
-                Err(e) => err_msg = e; done = true; Vec::new()
+            // 3. On HOF-injection gens (1/20), run fused Front 0 + Sample reduction now (1 sync!)
+            when(do_hof_inj) {
+                match(gpu_reduce_and_sample_launch(&*pool, near_perf, samp_seed, per_g_samp)) {
+                    Ok(_) => (),
+                    Err(e) => err_msg = e; done = true
+                };
+                when(not(done)) {
+                    match(gpu_reduce_and_sample_sync(&*pool, per_g_samp)) {
+                        Ok((r, s)) => reds = r; samples = s,
+                        Err(e) => err_msg = e; done = true
+                    }
+                }
             };
 
             when(not(done)) {
@@ -737,18 +783,113 @@ pub fn train_beagle_with_pool(spec: &ProblemSpec, cfg: &RunConfig, pool: &mut Gp
                     }
                 };
 
-                // Download ONLY top 1-2 scripts (~1.6 KB total!) for HOF & verification
+                // 3b. Launch top-2 script extraction ASYNCHRONOUSLY, overlap CPU Front 0 + Pareto peeling + partner
+                //     selection, enqueue `fn_count` (+ `fn_pack` on 1 GPU), then do ONE single GPU sync!
+                let ext_same_g = best_idx != NONE_U32 and { short_idx != NONE_U32 } and { short_gpu == best_gpu } and { short_idx != best_idx };
+                let ext_other_g = best_idx != NONE_U32 and { short_idx != NONE_U32 } and { not(ext_same_g) } and { short_gpu != best_gpu };
+                when(best_idx != NONE_U32) {
+                    let idx1 = if(ext_same_g) { short_idx } else { NONE_U32 };
+                    match(gpu_extract_pair_launch(&pool.devs[best_gpu], best_idx, idx1)) {
+                        Ok(_) => (), Err(e) => err_msg = e; done = true
+                    };
+                    when(not(done) and { ext_other_g }) {
+                        match(gpu_extract_pair_launch(&pool.devs[short_gpu], short_idx, NONE_U32)) {
+                            Ok(_) => (), Err(e) => err_msg = e; done = true
+                        }
+                    }
+                };
+
+                // Merge global 1-per-length Pareto Front 0 & peel 100-sample microcosm ON CPU while `fn_extract` runs!
+                let mut front_gpu = [0usize; 101];
+                let mut front_org = [NONE_U32; 101];
+                let mut front_cnt = 0usize;
+                let mut running_best = 1i32;
+                let mut l = 1usize;
+                while({ l <= MAX_SCRIPT_LEN }) {
+                    let mut bsc = 1i32;
+                    let mut bg = 0usize;
+                    let mut bi = NONE_U32;
+                    for_n(ng) { g =>
+                        let s = reds[g].best_by_len[l];
+                        let idx = reds[g].best_idx_by_len[l];
+                        when(idx != NONE_U32 and { s > bsc }) { bsc = s; bg = g; bi = idx }
+                    };
+                    when(bi != NONE_U32 and { bsc > running_best }) {
+                        front_gpu[l] = bg; front_org[l] = bi;
+                        running_best = bsc; front_cnt = front_cnt + 1
+                    };
+                    l = l + 1
+                };
+                let mut dev_front_idxs: Vec<Vec<u32>> = Vec::with_capacity(ng);
+                for_n(ng) { _ => Vec::push(&mut dev_front_idxs, Vec::filled(101, NONE_U32)) };
+                l = 1;
+                while({ l <= MAX_SCRIPT_LEN }) {
+                    when(front_org[l] != NONE_U32) { dev_front_idxs[front_gpu[l]][l] = front_org[l] };
+                    l = l + 1
+                };
+                let mut layer_cuts = build_layers_from_samples(&samples, &dev_front_idxs);
+                let nl = layer_cuts.len();
+                let mut cuts_flat: Vec<i32> = Vec::with_capacity(nl * 101);
+                for_n(nl) { li => for_n(101) { ll => Vec::push(&mut cuts_flat, layer_cuts[li][ll]) } };
+                let mut partner_idxs: Vec<Vec<u32>> = Vec::with_capacity(ng);
+                for_n(ng) { _ => Vec::push(&mut partner_idxs, Vec::with_capacity(512)) };
+                l = 1;
+                while({ l <= MAX_SCRIPT_LEN }) {
+                    when(front_org[l] != NONE_U32) { Vec::push(&mut partner_idxs[front_gpu[l]], front_org[l]) };
+                    l = l + 1
+                };
+                for_n(ng) { g =>
+                    let s = &samples[g];
+                    let n_s = s.len() / 3;
+                    let start_k = if(n_s > 100) { 100 } else { 0 };
+                    let mut k = start_k;
+                    while({ k < n_s }) {
+                        let idx = s[k * 3];
+                        let len = s[k * 3 + 1] as usize;
+                        let sc = u32_to_i32_bits(s[k * 3 + 2]);
+                        when(len > 0 and { len <= MAX_SCRIPT_LEN }) {
+                            if(dev_front_idxs[g][len] == idx) {
+                                Vec::push(&mut partner_idxs[g], idx)
+                            } else {
+                                let ly = estimate_layer_cpu(len, sc, &layer_cuts);
+                                when(ly <= CROSSOVER_LAYER_MAX) { Vec::push(&mut partner_idxs[g], idx) }
+                            }
+                        };
+                        k = k + 1
+                    }
+                };
+                for_n(samples.len()) { g => free_vec(&mut samples[g]) };
+                free_vec(&mut samples);
+
+                // Launch `fn_count` (+ async `fn_pack` on 1 GPU!) and sync ONCE for BOTH `layer_sizes` & `extract`!
+                let mut n_partners_pre = 0usize;
+                let mut layer_sizes: Vec<usize> = Vec::new();
+                when(not(done)) {
+                    match(gpu_count_layers_launch(&*pool, &dev_front_idxs, &cuts_flat, nl)) {
+                        Ok(_) => (), Err(e) => err_msg = e; done = true
+                    };
+                    when(not(done) and { ng == 1 }) {
+                        match(gpu_prepare_partners(&*pool, &partner_idxs)) {
+                            Ok(np) => n_partners_pre = np, Err(e) => err_msg = e; done = true
+                        }
+                    };
+                    when(not(done)) {
+                        match(gpu_count_layers_sync(&*pool, nl)) {
+                            Ok(v) => layer_sizes = v, Err(e) => err_msg = e; done = true
+                        }
+                    }
+                };
+
+                // Download top 1-2 scripts (~1.6 KB total — already completed before the sync above!)
                 let mut gcmds: Vec<u64> = Vec::new();
                 let mut scmds: Vec<u64> = Vec::new();
-                when(best_idx != NONE_U32) {
-                    let same_g = short_idx != NONE_U32 and { short_gpu == best_gpu } and { short_idx != best_idx };
-                    let idx1 = if(same_g) { short_idx } else { NONE_U32 };
-                    match(gpu_extract_pair(&pool.devs[best_gpu], best_idx, idx1)) {
+                when(not(done) and { best_idx != NONE_U32 }) {
+                    match(gpu_extract_pair_download(&pool.devs[best_gpu])) {
                         Ok((c0, c1)) => gcmds = c0; scmds = c1,
                         Err(e) => err_msg = e; done = true
                     };
-                    when(not(done) and { short_idx != NONE_U32 } and { not(same_g) } and { short_gpu != best_gpu }) {
-                        match(gpu_extract_pair(&pool.devs[short_gpu], short_idx, NONE_U32)) {
+                    when(not(done) and { ext_other_g }) {
+                        match(gpu_extract_pair_download(&pool.devs[short_gpu])) {
                             Ok((c0, mut c1)) => scmds = c0; free_vec(&mut c1),
                             Err(e) => err_msg = e; done = true
                         }
@@ -784,34 +925,38 @@ pub fn train_beagle_with_pool(spec: &ProblemSpec, cfg: &RunConfig, pool: &mut Gp
                         })
                         or { cfg.no_early_stop and { hof.len() > 0 } and { hof[0].avg_score >= max_gen_score - 2000000i32 } and { (gen % 50) == 0 } };
                     when(check_now) {
-                        let (ok1, vp1, mut full1) = try_verify_fresh(spec, &gcmds, gen_seed);
-                        when(vp1 > best_val_pass) { best_val_pass = vp1; free_vec(&mut best_val_cmds); best_val_cmds = clone(&gcmds) };
-                        if(ok1 and { not(cfg.no_early_stop) }) {
-                            free_vec(&mut best_ever.cmds);
-                            best_ever.verified = true; best_ever.cmds = clone(&gcmds); best_ever.score = best_sc;
-                            verified_cmds = full1; done = true
-                        } else {
-                            free_vec(&mut full1);
-                            when(scmds.len() > 0) {
-                                let (ok_s, vp_s, mut full_s) = try_verify_fresh(spec, &scmds, int_wrapping_add(gen_seed, 313131u64));
-                                when(vp_s > best_val_pass) { best_val_pass = vp_s; free_vec(&mut best_val_cmds); best_val_cmds = clone(&scmds) };
-                                if(ok_s and { not(cfg.no_early_stop) }) {
+                        let periodic = (gen % 25) == 0;
+                        when(periodic or { not(cmds_equal(&gcmds, &last_ver_g)) }) {
+                            free_vec(&mut last_ver_g); last_ver_g = clone(&gcmds);
+                            let (ok1, vp1, mut full1) = try_verify_fresh(spec, &gcmds, gen_seed);
+                            when(vp1 > best_val_pass) { best_val_pass = vp1; free_vec(&mut best_val_cmds); best_val_cmds = clone(&gcmds) };
+                            if(ok1 and { not(cfg.no_early_stop) }) {
+                                free_vec(&mut best_ever.cmds);
+                                best_ever.verified = true; best_ever.cmds = clone(&gcmds); best_ever.score = best_sc;
+                                verified_cmds = full1; done = true
+                            } else { free_vec(&mut full1) }
+                        };
+                        when(not(done) and { scmds.len() > 0 } and { periodic or { not(cmds_equal(&scmds, &last_ver_s)) } }) {
+                            free_vec(&mut last_ver_s); last_ver_s = clone(&scmds);
+                            let (ok_s, vp_s, mut full_s) = try_verify_fresh(spec, &scmds, int_wrapping_add(gen_seed, 313131u64));
+                            when(vp_s > best_val_pass) { best_val_pass = vp_s; free_vec(&mut best_val_cmds); best_val_cmds = clone(&scmds) };
+                            if(ok_s and { not(cfg.no_early_stop) }) {
+                                free_vec(&mut best_ever.cmds);
+                                best_ever.verified = true; best_ever.cmds = clone(&scmds); best_ever.score = short_sc;
+                                verified_cmds = full_s; done = true
+                            } else { free_vec(&mut full_s) }
+                        };
+                        when(not(done) and { hof.len() > 0 }) {
+                            let h0 = &hof[0];
+                            when(not(cmds_equal(&h0.cmds, &gcmds)) and { periodic or { not(cmds_equal(&h0.cmds, &last_ver_h)) } }) {
+                                free_vec(&mut last_ver_h); last_ver_h = clone(&h0.cmds);
+                                let (ok2, vp2, mut full2) = try_verify_fresh(spec, &h0.cmds, int_wrapping_add(gen_seed, 424242u64));
+                                when(vp2 > best_val_pass) { best_val_pass = vp2; free_vec(&mut best_val_cmds); best_val_cmds = clone(&h0.cmds) };
+                                if(ok2 and { not(cfg.no_early_stop) }) {
                                     free_vec(&mut best_ever.cmds);
-                                    best_ever.verified = true; best_ever.cmds = clone(&scmds); best_ever.score = short_sc;
-                                    verified_cmds = full_s; done = true
-                                } else { free_vec(&mut full_s) }
-                            };
-                            when(not(done) and { hof.len() > 0 }) {
-                                let h0 = &hof[0];
-                                when(not(cmds_equal(&h0.cmds, &gcmds))) {
-                                    let (ok2, vp2, mut full2) = try_verify_fresh(spec, &h0.cmds, int_wrapping_add(gen_seed, 424242u64));
-                                    when(vp2 > best_val_pass) { best_val_pass = vp2; free_vec(&mut best_val_cmds); best_val_cmds = clone(&h0.cmds) };
-                                    if(ok2 and { not(cfg.no_early_stop) }) {
-                                        free_vec(&mut best_ever.cmds);
-                                        best_ever.verified = true; best_ever.cmds = clone(&h0.cmds); best_ever.score = h0.avg_score;
-                                        verified_cmds = full2; done = true
-                                    } else { free_vec(&mut full2) }
-                                }
+                                    best_ever.verified = true; best_ever.cmds = clone(&h0.cmds); best_ever.score = h0.avg_score;
+                                    verified_cmds = full2; done = true
+                                } else { free_vec(&mut full2) }
                             }
                         }
                     };
@@ -845,156 +990,87 @@ pub fn train_beagle_with_pool(spec: &ProblemSpec, cfg: &RunConfig, pool: &mut Gp
                             total_births = total_births + pool_total_orgs(&*pool);
                             births_at_highest = total_births
                         } else {
-                            // 6a. Merge global 1-per-length Pareto Front 0 across all GPUs (`O(101 * ng)`)
-                            let mut front_gpu = [0usize; 101];
-                            let mut front_org = [NONE_U32; 101];
-                            let mut front_cnt = 0usize;
-                            let mut running_best = 1i32;
-                            let mut l = 1usize;
-                            while({ l <= MAX_SCRIPT_LEN }) {
-                                let mut bsc = 1i32;
-                                let mut bg = 0usize;
-                                let mut bi = NONE_U32;
-                                for_n(ng) { g =>
-                                    let s = reds[g].best_by_len[l];
-                                    let idx = reds[g].best_idx_by_len[l];
-                                    when(idx != NONE_U32 and { s > bsc }) { bsc = s; bg = g; bi = idx }
-                                };
-                                when(bi != NONE_U32 and { bsc > running_best }) {
-                                    front_gpu[l] = bg; front_org[l] = bi;
-                                    running_best = bsc; front_cnt = front_cnt + 1
-                                };
-                                l = l + 1
+                            // 6e. Compute exact NSGA-II offspring quotas (`front_target`, `layer_targets`)
+                            let target_sz = target_colony_size(spec, gen - gen_at_reset);
+                            let mut total_w = 0.0;
+                            let mut w = 1.0 / DECAY_FACTOR;
+                            for_n(nl + 1) { _ => total_w = total_w + w; w = w / DECAY_FACTOR };
+                            let front_target = if(front_cnt > 0) {
+                                (f64(int(target_sz)) / DECAY_FACTOR) / f64(int(front_cnt)) / total_w
+                            } else { 0.0 };
+                            let mut layer_targets_f32: Vec<f32> = Vec::with_capacity(nl);
+                            let mut lw = 1.0 / (DECAY_FACTOR * DECAY_FACTOR);
+                            for_n(nl) { li =>
+                                let sz = layer_sizes[li];
+                                let lt = if(sz > 0) { (f64(int(target_sz)) * lw) / f64(int(sz)) / total_w } else { 0.0 };
+                                Vec::push(&mut layer_targets_f32, lt as f32);
+                                lw = lw / DECAY_FACTOR
                             };
 
-                            let mut dev_front_idxs: Vec<Vec<u32>> = Vec::with_capacity(ng);
-                            for_n(ng) { _ => Vec::push(&mut dev_front_idxs, Vec::filled(101, NONE_U32)) };
+                            // Pre-expand Front 0 child counts per GPU (`O(100)`) so Pass 9A runs 1 thread/child!
+                            let mut dev_front_orgs: Vec<Vec<u32>> = Vec::with_capacity(ng);
+                            let mut dev_front_prefixes: Vec<Vec<u32>> = Vec::with_capacity(ng);
+                            let mut dev_front_totals: Vec<u32> = Vec::filled(ng, 0u32);
+                            for_n(ng) { _ =>
+                                Vec::push(&mut dev_front_orgs, Vec::with_capacity(101));
+                                Vec::push(&mut dev_front_prefixes, Vec::with_capacity(102))
+                            };
+                            let mut fst = int_wrapping_add(gen_seed, 54321u64);
                             l = 1;
                             while({ l <= MAX_SCRIPT_LEN }) {
-                                when(front_org[l] != NONE_U32) { dev_front_idxs[front_gpu[l]][l] = front_org[l] };
+                                when(front_org[l] != NONE_U32) {
+                                    let g = front_gpu[l];
+                                    let u0 = f64(int(int_and(int_shr(splitmix_step(&mut fst), 11u64), 9007199254740991u64))) * (1.0 / 9007199254740992.0);
+                                    let prob = front_target * (0.75 + u0 * 0.5);
+                                    let base_c = if(prob > 0.0) { int(prob) as u32 } else { 0u32 };
+                                    let frac = prob - f64(int(base_c));
+                                    let u1 = f64(int(int_and(int_shr(splitmix_step(&mut fst), 11u64), 9007199254740991u64))) * (1.0 / 9007199254740992.0);
+                                    let n_ch = base_c + (if(u1 < frac) { 1u32 } else { 0u32 });
+                                    when(n_ch > 0u32) {
+                                        Vec::push(&mut dev_front_orgs[g], front_org[l]);
+                                        Vec::push(&mut dev_front_prefixes[g], dev_front_totals[g]);
+                                        dev_front_totals[g] = dev_front_totals[g] + n_ch
+                                    }
+                                };
                                 l = l + 1
                             };
 
-                            // 6b. Gather 100 microcosm + 4096 partner candidates on GPU (~50 KB D2H)
-                            let per_g_samp = (TOTAL_SAMPLES_N + ng - 1) / ng;
-                            let mut samples = match(gpu_sample_meta(&*pool, int_wrapping_add(gen_seed, 777u64), per_g_samp)) {
-                                Ok(v) => v, Err(e) => err_msg = e; done = true; Vec::new()
+                            // 6f. Multi-GPU partner merge (1-GPU already packed asynchronously above!) & ASYNC reproduce!
+                            let n_partners = if(ng == 1) { n_partners_pre } else {
+                                match(gpu_prepare_partners(&*pool, &partner_idxs)) {
+                                    Ok(np) => np, Err(e) => err_msg = e; done = true; 0
+                                }
                             };
-
                             when(not(done)) {
-                                // 6c. Build microcosm Pareto layers (<= 32 layers) & select elite partner indices
-                                let mut layer_cuts = build_layers_from_samples(&samples, &dev_front_idxs);
-                                let nl = layer_cuts.len();
-                                let mut cuts_flat: Vec<i32> = Vec::with_capacity(nl * 101);
-                                for_n(nl) { li => for_n(101) { ll => Vec::push(&mut cuts_flat, layer_cuts[li][ll]) } };
-
-                                let mut partner_idxs: Vec<Vec<u32>> = Vec::with_capacity(ng);
-                                for_n(ng) { _ => Vec::push(&mut partner_idxs, Vec::with_capacity(512)) };
-                                l = 1;
-                                while({ l <= MAX_SCRIPT_LEN }) {
-                                    when(front_org[l] != NONE_U32) { Vec::push(&mut partner_idxs[front_gpu[l]], front_org[l]) };
-                                    l = l + 1
+                                match(gpu_reproduce_launch(
+                                    pool, &dev_front_orgs, &dev_front_prefixes, &dev_front_totals,
+                                    &layer_targets_f32, nl, n_partners,
+                                    int_wrapping_add(gen_seed, 99991u64), ni
+                                )) {
+                                    Ok(_) => (), Err(e) => err_msg = e; done = true
                                 };
-                                for_n(ng) { g =>
-                                    let s = &samples[g];
-                                    let n_s = s.len() / 3;
-                                    let start_k = if(n_s > 100) { 100 } else { 0 };
-                                    let mut k = start_k;
-                                    while({ k < n_s }) {
-                                        let idx = s[k * 3];
-                                        let len = s[k * 3 + 1] as usize;
-                                        let sc = u32_to_i32_bits(s[k * 3 + 2]);
-                                        when(len > 0 and { len <= MAX_SCRIPT_LEN }) {
-                                            if(dev_front_idxs[g][len] == idx) {
-                                                Vec::push(&mut partner_idxs[g], idx)
-                                            } else {
-                                                let ly = estimate_layer_cpu(len, sc, &layer_cuts);
-                                                when(ly <= CROSSOVER_LAYER_MAX) { Vec::push(&mut partner_idxs[g], idx) }
-                                            }
-                                        };
-                                        k = k + 1
-                                    }
+                                // OVERLAP CPU sampling + 4096-pt Adaptive Learning for `gen + 1` WHILE GPU reproduces!
+                                when(not(done) and { gen < cfg.max_generations }) {
+                                    let next_seed = int_wrapping_add(cfg.seed, int_wrapping_mul((gen + 1) as u64, 6364136223846793005u64));
+                                    free_vec(&mut inputs); free_vec(&mut targets);
+                                    let (ni_v, nt_v) = with_rng(next_seed) { sample_experiments(spec, n_exps) };
+                                    inputs = ni_v; targets = nt_v;
+                                    when(hof.len() > 0 and { hof[0].avg_score > adapt_thresh }) {
+                                        let h0 = &hof[0];
+                                        apply_adaptive_learning(spec, &h0.cmds, &mut inputs, &mut targets, int_wrapping_add(next_seed, 31337u64))
+                                    };
+                                    has_next_exps = true
                                 };
-                                for_n(samples.len()) { g => free_vec(&mut samples[g]) };
-                                free_vec(&mut samples);
-
-                                // 6d. Count organisms per Pareto layer on GPU (128 B D2H!)
-                                let mut layer_sizes = match(gpu_count_layers(&*pool, &dev_front_idxs, &cuts_flat, nl)) {
-                                    Ok(v) => v, Err(e) => err_msg = e; done = true; Vec::new()
-                                };
-
                                 when(not(done)) {
-                                    // 6e. Compute exact NSGA-II offspring quotas (`front_target`, `layer_targets`)
-                                    let target_sz = target_colony_size(spec, gen - gen_at_reset);
-                                    let mut total_w = 0.0;
-                                    let mut w = 1.0 / DECAY_FACTOR;
-                                    for_n(nl + 1) { _ => total_w = total_w + w; w = w / DECAY_FACTOR };
-                                    let front_target = if(front_cnt > 0) {
-                                        (f64(int(target_sz)) / DECAY_FACTOR) / f64(int(front_cnt)) / total_w
-                                    } else { 0.0 };
-                                    let mut layer_targets_f32: Vec<f32> = Vec::with_capacity(nl);
-                                    let mut lw = 1.0 / (DECAY_FACTOR * DECAY_FACTOR);
-                                    for_n(nl) { li =>
-                                        let sz = layer_sizes[li];
-                                        let lt = if(sz > 0) { (f64(int(target_sz)) * lw) / f64(int(sz)) / total_w } else { 0.0 };
-                                        Vec::push(&mut layer_targets_f32, lt as f32);
-                                        lw = lw / DECAY_FACTOR
+                                    match(gpu_reproduce_sync(pool)) {
+                                        Ok(_) => (), Err(e) => err_msg = e; done = true
                                     };
-
-                                    // Pre-expand Front 0 child counts per GPU (`O(100)`) so Pass 9A runs 1 thread/child!
-                                    let mut dev_front_orgs: Vec<Vec<u32>> = Vec::with_capacity(ng);
-                                    let mut dev_front_prefixes: Vec<Vec<u32>> = Vec::with_capacity(ng);
-                                    let mut dev_front_totals: Vec<u32> = Vec::filled(ng, 0u32);
-                                    for_n(ng) { _ =>
-                                        Vec::push(&mut dev_front_orgs, Vec::with_capacity(101));
-                                        Vec::push(&mut dev_front_prefixes, Vec::with_capacity(102))
-                                    };
-                                    let mut fst = int_wrapping_add(gen_seed, 54321u64);
-                                    l = 1;
-                                    while({ l <= MAX_SCRIPT_LEN }) {
-                                        when(front_org[l] != NONE_U32) {
-                                            let g = front_gpu[l];
-                                            let u0 = f64(int(int_and(int_shr(splitmix_step(&mut fst), 11u64), 9007199254740991u64))) * (1.0 / 9007199254740992.0);
-                                            let prob = front_target * (0.75 + u0 * 0.5);
-                                            let base_c = if(prob > 0.0) { int(prob) as u32 } else { 0u32 };
-                                            let frac = prob - f64(int(base_c));
-                                            let u1 = f64(int(int_and(int_shr(splitmix_step(&mut fst), 11u64), 9007199254740991u64))) * (1.0 / 9007199254740992.0);
-                                            let n_ch = base_c + (if(u1 < frac) { 1u32 } else { 0u32 });
-                                            when(n_ch > 0u32) {
-                                                Vec::push(&mut dev_front_orgs[g], front_org[l]);
-                                                Vec::push(&mut dev_front_prefixes[g], dev_front_totals[g]);
-                                                dev_front_totals[g] = dev_front_totals[g] + n_ch
-                                            }
-                                        };
-                                        l = l + 1
-                                    };
-
-                                    // 6f. Pack global elite partner pool & run 100% GPU reproduction + double-buffer swap!
-                                    let n_partners = match(gpu_prepare_partners(&*pool, &partner_idxs)) {
-                                        Ok(np) => np, Err(e) => err_msg = e; done = true; 0
-                                    };
-                                    when(not(done)) {
-                                        match(gpu_reproduce(
-                                            pool, &dev_front_orgs, &dev_front_prefixes, &dev_front_totals,
-                                            &layer_targets_f32, nl, n_partners,
-                                            int_wrapping_add(gen_seed, 99991u64), ni
-                                        )) {
-                                            Ok(_) => (), Err(e) => err_msg = e; done = true
-                                        };
-                                        total_births = total_births + pool_total_orgs(&*pool)
-                                    };
-                                    for_n(ng) { g => free_vec(&mut dev_front_orgs[g]); free_vec(&mut dev_front_prefixes[g]) };
-                                    free_vec(&mut dev_front_orgs); free_vec(&mut dev_front_prefixes); free_vec(&mut dev_front_totals);
-                                    free_vec(&mut layer_targets_f32)
-                                };
-                                for_n(ng) { g => free_vec(&mut partner_idxs[g]) };
-                                free_vec(&mut partner_idxs);
-                                free_vec(&mut layer_sizes);
-                                free_vec(&mut cuts_flat);
-                                free_vec(&mut layer_cuts)
+                                    total_births = total_births + pool_total_orgs(&*pool)
+                                }
                             };
-                            for_n(ng) { g => free_vec(&mut dev_front_idxs[g]) };
-                            free_vec(&mut dev_front_idxs)
+                            for_n(ng) { g => free_vec(&mut dev_front_orgs[g]); free_vec(&mut dev_front_prefixes[g]) };
+                            free_vec(&mut dev_front_orgs); free_vec(&mut dev_front_prefixes); free_vec(&mut dev_front_totals);
+                            free_vec(&mut layer_targets_f32)
                         }
                     };
 
@@ -1119,12 +1195,24 @@ pub fn train_beagle_with_pool(spec: &ProblemSpec, cfg: &RunConfig, pool: &mut Gp
                     when(cfg.stop_after_births > 0 and { total_births > cfg.stop_after_births }) { done = true };
                     when(cfg.stop_after_sec > 0 and { elapsed_ms >= (cfg.stop_after_sec as i64) * 1000i64 }) { done = true };
                     gen = gen + 1
-                }
+                };
+                for_n(ng) { g => free_vec(&mut partner_idxs[g]) };
+                free_vec(&mut partner_idxs);
+                free_vec(&mut layer_sizes);
+                free_vec(&mut cuts_flat);
+                free_vec(&mut layer_cuts);
+                for_n(ng) { g => free_vec(&mut dev_front_idxs[g]) };
+                free_vec(&mut dev_front_idxs)
             }
         };
-        free_vec(&mut inputs);
-        free_vec(&mut targets)
+        for_n(samples.len()) { g => free_vec(&mut samples[g]) };
+        free_vec(&mut samples)
     };
+    free_vec(&mut inputs);
+    free_vec(&mut targets);
+    free_vec(&mut last_ver_g);
+    free_vec(&mut last_ver_s);
+    free_vec(&mut last_ver_h);
 
     when(term.active) { print(ansi_exit()) };
     tui_leave(term);

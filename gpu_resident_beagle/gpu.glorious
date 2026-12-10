@@ -27,7 +27,7 @@ use std::gpu::{
     gpu_st_global_f32, gpu_st_global_u32, gpu_st_global_u64,
     gpu_ld_shared_f32, gpu_st_shared_f32, gpu_ld_shared_u32, gpu_st_shared_u32,
     gpu_ld_shared_u64, gpu_st_shared_u64, gpu_ld_shared_u16, gpu_st_shared_u16,
-    gpu_atomic_add_u32
+    gpu_atomic_add_u32, gpu_atomic_add_shared_u32
 };
 use std::cuda::{CudaCtx, CudaModule, CudaFunc, DeviceBuf};
 use crate::vm::{
@@ -43,6 +43,19 @@ extern "C" {
     fn cuMemHostAlloc(pp: usize, bytesize: usize, flags: u32) -> i32;
     fn cuMemFreeHost(p: usize) -> i32;
     fn cuMemcpyHtoDAsync_v2(dst: u64, src: usize, bytesize: usize, hstream: u64) -> i32;
+    fn cuMemsetD32Async(dst: u64, val: u32, count: usize, hstream: u64) -> i32;
+}
+
+const STAGE_FRONT_IDX: usize  = 0;
+const STAGE_LAYER_CUTS: usize = 512;
+const STAGE_P_IDXS: usize     = 13824;
+const STAGE_LAYER_TGTS: usize = 31232;
+const STAGE_FRONT_ORGS: usize = 31488;
+const STAGE_FRONT_PRE: usize  = 32000;
+
+fn gpu_zero_u32_async(dst: u64, count: usize) -> Result<(), i32> {
+    let rc = unsafe { cuMemsetD32Async(dst, 0u32, count, 0u64) };
+    if(rc == 0i32) { Ok(()) } else { Err(rc) }
 }
 
 pub struct PinnedBuf { pub ptr: usize, pub bytes: usize }
@@ -57,6 +70,30 @@ impl PinnedBuf {
     pub fn upload_async(self: PinnedBuf, dst: u64, nbytes: usize) -> Result<(), i32> {
         if(nbytes == 0) { Ok(()) } else {
             let rc = unsafe { cuMemcpyHtoDAsync_v2(dst, self.ptr, nbytes, 0u64) };
+            if(rc == 0i32) { Ok(()) } else { Err(rc) }
+        }
+    }
+    pub fn upload_u32_at_async(self: PinnedBuf, off: usize, dst: u64, v: &Vec<u32>, n: usize) -> Result<(), i32> {
+        if(n == 0) { Ok(()) } else {
+            let base = self.ptr + off;
+            for_n(n) { i => unsafe { ptr_write<u32>(base + i * 4, 32, v[i]) } };
+            let rc = unsafe { cuMemcpyHtoDAsync_v2(dst, base, n * 4, 0u64) };
+            if(rc == 0i32) { Ok(()) } else { Err(rc) }
+        }
+    }
+    pub fn upload_i32_at_async(self: PinnedBuf, off: usize, dst: u64, v: &Vec<i32>, n: usize) -> Result<(), i32> {
+        if(n == 0) { Ok(()) } else {
+            let base = self.ptr + off;
+            for_n(n) { i => unsafe { ptr_write<i32>(base + i * 4, 32, v[i]) } };
+            let rc = unsafe { cuMemcpyHtoDAsync_v2(dst, base, n * 4, 0u64) };
+            if(rc == 0i32) { Ok(()) } else { Err(rc) }
+        }
+    }
+    pub fn upload_f32_at_async(self: PinnedBuf, off: usize, dst: u64, v: &Vec<f32>, n: usize) -> Result<(), i32> {
+        if(n == 0) { Ok(()) } else {
+            let base = self.ptr + off;
+            for_n(n) { i => unsafe { ptr_write<f32>(base + i * 4, 32, v[i]) } };
+            let rc = unsafe { cuMemcpyHtoDAsync_v2(dst, base, n * 4, 0u64) };
             if(rc == 0i32) { Ok(()) } else { Err(rc) }
         }
     }
@@ -166,19 +203,14 @@ fn g_pcg_step(st: u32) -> u32 {
 // Unconditional 32-lane warp-aggregated global atomic allocation (32x fewer L2 atomics, zero divergence!).
 // ALL 32 lanes in the warp MUST execute this helper unconditionally (pass `val = 0u32` for inactive lanes).
 #[inline(always)]
-fn warp_alloc_u32(counters_ptr: u64, slot: u64, val: u32, lane: u32) -> u32 {
+unsafe fn warp_alloc_u32(counters_ptr: u64, slot: u64, val: u32, lane: u32) -> u32 {
     gpu_syncwarp(4294967295u32);
     let mut x = val;
-    let s1 = gpu_shfl_idx_u32(x, if(lane >= 1u32) { lane - 1u32 } else { 0u32 });
-    when(lane >= 1u32) { x = x + s1 };
-    let s2 = gpu_shfl_idx_u32(x, if(lane >= 2u32) { lane - 2u32 } else { 0u32 });
-    when(lane >= 2u32) { x = x + s2 };
-    let s4 = gpu_shfl_idx_u32(x, if(lane >= 4u32) { lane - 4u32 } else { 0u32 });
-    when(lane >= 4u32) { x = x + s4 };
-    let s8 = gpu_shfl_idx_u32(x, if(lane >= 8u32) { lane - 8u32 } else { 0u32 });
-    when(lane >= 8u32) { x = x + s8 };
-    let s16 = gpu_shfl_idx_u32(x, if(lane >= 16u32) { lane - 16u32 } else { 0u32 });
-    when(lane >= 16u32) { x = x + s16 };
+    let s1 = gpu_shfl_up_u32(x, 1u32);   when(lane >= 1u32)  { x = x + s1 };
+    let s2 = gpu_shfl_up_u32(x, 2u32);   when(lane >= 2u32)  { x = x + s2 };
+    let s4 = gpu_shfl_up_u32(x, 4u32);   when(lane >= 4u32)  { x = x + s4 };
+    let s8 = gpu_shfl_up_u32(x, 8u32);   when(lane >= 8u32)  { x = x + s8 };
+    let s16 = gpu_shfl_up_u32(x, 16u32); when(lane >= 16u32) { x = x + s16 };
     let total = gpu_shfl_idx_u32(x, 31u32);
     let base = if(lane == 0u32 and { total > 0u32 }) { gpu_atomic_add_u32(counters_ptr, slot, total) } else { 0u32 };
     gpu_shfl_idx_u32(base, 0u32) + (x - val)
@@ -266,26 +298,26 @@ fn gbuf_u16_off(tid: u32, idx: u32) -> u32 {
 }
 
 #[inline(always)]
-fn g_st_init(tid: u32, seed: u64) {
+unsafe fn g_st_init(tid: u32, seed: u64) {
     let s32 = int_xor(seed as u32, int_shr(seed, 32u64) as u32);
     gpu_st_shared_u32(g_st_off(tid), g_pcg_out(g_pcg_step(s32)));
     gpu_st_shared_u32(g_meta_off(tid), 0u32)
 }
 #[inline(always)]
-fn g_next_u32(tid: u32) -> u32 {
+unsafe fn g_next_u32(tid: u32) -> u32 {
     let off = g_st_off(tid);
     let ns = g_pcg_step(gpu_ld_shared_u32(off));
     gpu_st_shared_u32(off, ns);
     int_xor(ns, int_shr(ns, 16u32))
 }
 #[inline(always)]
-fn g_rand_bound(tid: u32, bound: u32) -> u32 { g_bound_u32(g_next_u32(tid), bound) }
+unsafe fn g_rand_bound(tid: u32, bound: u32) -> u32 { g_bound_u32(g_next_u32(tid), bound) }
 #[inline(always)]
-fn g_rand_f32(tid: u32) -> f32 { g_f32_from_u32(g_next_u32(tid)) }
+unsafe fn g_rand_f32(tid: u32) -> f32 { g_f32_from_u32(g_next_u32(tid)) }
 #[inline(always)]
-fn g_get_len(tid: u32) -> u32 { int_and(gpu_ld_shared_u32(g_meta_off(tid)), 65535u32) }
+unsafe fn g_get_len(tid: u32) -> u32 { int_and(gpu_ld_shared_u32(g_meta_off(tid)), 65535u32) }
 #[inline(always)]
-fn g_set_len(tid: u32, len: u32) {
+unsafe fn g_set_len(tid: u32, len: u32) {
     let off = g_meta_off(tid);
     let hi = int_and(gpu_ld_shared_u32(off), 4294901760u32);
     gpu_st_shared_u32(off, int_or(hi, int_and(len, 65535u32)))
@@ -299,18 +331,18 @@ fn gtag_idx(t: u32) -> u32 { int_shr(t, 5u32) }
 fn gtag_make(op: u32, idx: u32) -> u32 { int_or(op, int_shl(idx, 5u32)) }
 
 #[inline(always)]
-fn gbuf_ld(tid: u32, idx: u32) -> u32 { gpu_ld_shared_u16(gbuf_u16_off(tid, idx)) as u32 }
+unsafe fn gbuf_ld(tid: u32, idx: u32) -> u32 { gpu_ld_shared_u16(gbuf_u16_off(tid, idx)) as u32 }
 #[inline(always)]
-fn gbuf_st(tid: u32, idx: u32, v: u32) { gpu_st_shared_u16(gbuf_u16_off(tid, idx), v as u16) }
+unsafe fn gbuf_st(tid: u32, idx: u32, v: u32) { gpu_st_shared_u16(gbuf_u16_off(tid, idx), v as u16) }
 
 #[inline(always)]
-fn g_cval_ld(tid: u32, cslot: u32) -> f32 { gpu_ld_shared_f32(g_cval_off(tid, cslot)) }
+unsafe fn g_cval_ld(tid: u32, cslot: u32) -> f32 { gpu_ld_shared_f32(g_cval_off(tid, cslot)) }
 #[inline(always)]
-fn g_cval_st(tid: u32, cslot: u32, v: f32) { gpu_st_shared_f32(g_cval_off(tid, cslot), v) }
+unsafe fn g_cval_st(tid: u32, cslot: u32, v: f32) { gpu_st_shared_f32(g_cval_off(tid, cslot), v) }
 
 // Cold constant-pool slot reclaimer (only invoked when bump counter reaches 16): zero `.local` memory!
 #[inline(never)]
-fn g_cpool_reclaim(tid: u32, v: f32) -> u32 {
+unsafe fn g_cpool_reclaim(tid: u32, v: f32) -> u32 {
     let len = g_get_len(tid);
     let mut mask = 0u32;
     let mut i = 0u32;
@@ -342,7 +374,7 @@ fn g_cpool_reclaim(tid: u32, v: f32) -> u32 {
 }
 
 #[inline(always)]
-fn g_tag_const(tid: u32, v: f32) -> u32 {
+unsafe fn g_tag_const(tid: u32, v: f32) -> u32 {
     let off = g_meta_off(tid);
     let meta = gpu_ld_shared_u32(off);
     let cp = int_shr(meta, 16u32);
@@ -355,18 +387,18 @@ fn g_tag_const(tid: u32, v: f32) -> u32 {
     }
 }
 #[inline(always)]
-fn gbuf_pack(tid: u32, c: u64) -> u32 {
+unsafe fn gbuf_pack(tid: u32, c: u64) -> u32 {
     let op = g_cmd_op(c);
     if(op == OP_CONST) { g_tag_const(tid, g_cmd_get_const(c)) } else { gtag_make(op, g_cmd_get_idx(c)) }
 }
 #[inline(always)]
-fn gbuf_unpack(tid: u32, t: u32) -> u64 {
+unsafe fn gbuf_unpack(tid: u32, t: u32) -> u64 {
     let op = gtag_op(t);
     if(op == OP_CONST) { g_cmd_const(g_cval_ld(tid, gtag_idx(t))) } else { g_cmd_idx(op, gtag_idx(t)) }
 }
 
 #[inline(always)]
-fn gbuf_insert(tid: u32, len: u32, addr: u32, t: u32) -> u32 {
+unsafe fn gbuf_insert(tid: u32, len: u32, addr: u32, t: u32) -> u32 {
     if(len >= 100u32 or { addr > len }) { len }
     else {
         let mut i = len;
@@ -377,7 +409,7 @@ fn gbuf_insert(tid: u32, len: u32, addr: u32, t: u32) -> u32 {
 }
 
 #[inline(always)]
-fn gbuf_remove(tid: u32, len: u32, addr: u32) -> u32 {
+unsafe fn gbuf_remove(tid: u32, len: u32, addr: u32) -> u32 {
     if(len == 0u32 or { addr >= len }) { len }
     else {
         let mut i = addr + 1u32;
@@ -387,7 +419,7 @@ fn gbuf_remove(tid: u32, len: u32, addr: u32) -> u32 {
 }
 
 #[inline(always)]
-fn gbuf_remove2(tid: u32, len: u32, addr: u32) -> u32 {
+unsafe fn gbuf_remove2(tid: u32, len: u32, addr: u32) -> u32 {
     if(len < 2u32 or { addr + 1u32 >= len }) { len }
     else {
         let mut i = addr + 2u32;
@@ -399,14 +431,14 @@ fn gbuf_remove2(tid: u32, len: u32, addr: u32) -> u32 {
 }
 
 #[inline(always)]
-fn g_stack_at(tid: u32, addr: u32) -> i32 {
+unsafe fn g_stack_at(tid: u32, addr: u32) -> i32 {
     let (mut acc, mut i) = (0i32, 0u32);
     while({ i < addr }) { acc = acc + g_op_se(gtag_op(gbuf_ld(tid, i))); i = i + 1u32 };
     acc
 }
 
 #[inline(always)]
-fn g_max_copy_idx(tid: u32, len: u32) -> u32 {
+unsafe fn g_max_copy_idx(tid: u32, len: u32) -> u32 {
     let (mut mx, mut i) = (0u32, 0u32);
     while({ i < len }) {
         let t = gbuf_ld(tid, i);
@@ -417,7 +449,7 @@ fn g_max_copy_idx(tid: u32, len: u32) -> u32 {
 }
 
 #[inline(always)]
-fn g_find_copy_addr(tid: u32, id: u32, paste_addr: u32) -> u32 {
+unsafe fn g_find_copy_addr(tid: u32, id: u32, paste_addr: u32) -> u32 {
     let mut i = paste_addr;
     let mut out = 0u32;
     let mut found = 0u32;
@@ -430,7 +462,7 @@ fn g_find_copy_addr(tid: u32, id: u32, paste_addr: u32) -> u32 {
 }
 
 #[inline(always)]
-fn g_rand_load_or_const(tid: u32, n_inputs: u32) -> u32 {
+unsafe fn g_rand_load_or_const(tid: u32, n_inputs: u32) -> u32 {
     if(int_and(g_next_u32(tid), 1u32) == 0u32) {
         gtag_make(OP_LOAD, g_rand_bound(tid, n_inputs))
     } else {
@@ -439,7 +471,7 @@ fn g_rand_load_or_const(tid: u32, n_inputs: u32) -> u32 {
 }
 
 #[inline(always)]
-fn g_rand_cmd_from_op(tid: u32, op: u32, n_inputs: u32, len: u32) -> u32 {
+unsafe fn g_rand_cmd_from_op(tid: u32, op: u32, n_inputs: u32, len: u32) -> u32 {
     if(op == OP_LOAD) {
         gtag_make(OP_LOAD, g_rand_bound(tid, n_inputs))
     } else if(op == OP_PASTE) {
@@ -456,7 +488,7 @@ fn g_rand_cmd_from_op(tid: u32, op: u32, n_inputs: u32, len: u32) -> u32 {
 }
 
 #[inline(never)]
-fn g_rand_valid_cmd(tid: u32, op_tbl_ptr: u64, n_inputs: u32, len: u32, want_effect: i32, stack_sz: i32) -> u32 {
+unsafe fn g_rand_valid_cmd(tid: u32, op_tbl_ptr: u64, n_inputs: u32, len: u32, want_effect: i32, stack_sz: i32) -> u32 {
     let wi = if(want_effect == -1i32) { 0u32 } else if(want_effect == 0i32) { 1u32 } else if(want_effect == 1i32) { 2u32 } else { 3u32 };
     let si = if(stack_sz <= 0i32) { 0u32 } else if(stack_sz == 1i32) { 1u32 } else { 2u32 };
     let b = wi * 3u32 + si;
@@ -470,17 +502,18 @@ fn g_rand_valid_cmd(tid: u32, op_tbl_ptr: u64, n_inputs: u32, len: u32, want_eff
 }
 
 #[inline(always)]
-fn g_insert_adjunct(tid: u32, c: u32, addr: u32) -> u32 {
+unsafe fn g_insert_adjunct(tid: u32, c: u32, addr: u32) -> (u32, u32) {
     let len0 = g_get_len(tid);
     if(gtag_op(c) == OP_PASTE and { addr > 0u32 } and { len0 < 100u32 }) {
         let ca0 = g_rand_bound(tid, addr);
-        g_set_len(tid, gbuf_insert(tid, len0, ca0 + 1u32, gtag_make(OP_COPY, gtag_idx(c))));
-        1u32
-    } else { 0u32 }
+        let ins_pos = ca0 + 1u32;
+        g_set_len(tid, gbuf_insert(tid, len0, ins_pos, gtag_make(OP_COPY, gtag_idx(c))));
+        (1u32, ins_pos)
+    } else { (0u32, addr) }
 }
 
 #[inline(never)]
-fn g_insert_random_at(tid: u32, op_tbl_ptr: u64, addr: u32, effect: i32, stack_sz: i32, n_inputs: u32) -> i32 {
+unsafe fn g_insert_random_at(tid: u32, op_tbl_ptr: u64, addr: u32, effect: i32, stack_sz: i32, n_inputs: u32) -> (i32, u32) {
     let len0 = g_get_len(tid);
     if(effect == 2i32 or { effect == -2i32 }) {
         let step = if(effect == 2i32) { 1i32 } else { -1i32 };
@@ -489,14 +522,15 @@ fn g_insert_random_at(tid: u32, op_tbl_ptr: u64, addr: u32, effect: i32, stack_s
         let c2_fix = if(gtag_op(c1) == OP_PASTE and { gtag_op(c2) == OP_PASTE }) { gtag_make(OP_PASTE, gtag_idx(c1) + 1u32) } else { c2 };
         let l1 = gbuf_insert(tid, len0, addr, c2_fix);
         g_set_len(tid, gbuf_insert(tid, l1, addr, c1));
-        let a1 = g_insert_adjunct(tid, c1, addr);
-        let a2 = g_insert_adjunct(tid, c2_fix, addr + 1u32 + a1);
-        (2u32 + a1 + a2) as i32
+        let (a1, d1) = g_insert_adjunct(tid, c1, addr);
+        let (a2, d2) = g_insert_adjunct(tid, c2_fix, addr + 1u32 + a1);
+        let md = if(d1 < d2) { d1 } else { d2 };
+        ((2u32 + a1 + a2) as i32, if(md < addr) { md } else { addr })
     } else {
         let c = g_rand_valid_cmd(tid, op_tbl_ptr, n_inputs, len0, effect, stack_sz);
         g_set_len(tid, gbuf_insert(tid, len0, addr, c));
-        let a1 = g_insert_adjunct(tid, c, addr);
-        (1u32 + a1) as i32
+        let (a1, d1) = g_insert_adjunct(tid, c, addr);
+        ((1u32 + a1) as i32, if(d1 < addr) { d1 } else { addr })
     }
 }
 
@@ -539,23 +573,24 @@ fn g_fold_binary(op: u32, a: f32, b: f32) -> f32 {
 //   - Single converged `gbuf_remove` / `gbuf_remove2` shift loop (eliminates 14 divergent shift copies -> warp-converged shifts & 3x smaller I-cache!)
 #[inline(never)]
 #[fast_math]
-fn g_remove_redundant(tid: u32) {
+unsafe fn g_remove_redundant(tid: u32, start_addr: u32) {
     let mut len = g_get_len(tid);
-    let mut addr = 0u32;
+    let mut addr = start_addr;
     let mut guard = 0u32;
     while({ addr + 1u32 < len and { guard < 256u32 } }) {
         // rem_n: 0=none, 1=remove1(rem_at), 2=remove2(rem_at), 3=paste+del(remove2(addr) + remove1(ca))
         let mut rem_n = 0u32;
         let mut rem_at = 0u32;
         let mut ca_del = 0u32;
+        let mut c1 = gbuf_ld(tid, addr);
         // Warp-converged scan: every lane advances until it hits a reduction or finishes,
         // then all active lanes execute the shift loop TOGETHER in lockstep!
         while({ addr + 1u32 < len and { guard < 256u32 } and { rem_n == 0u32 } }) {
             guard = guard + 1u32;
-            let c1 = gbuf_ld(tid, addr);
             let o1 = gtag_op(c1);
             if(int_and(int_shr(PRUNE_O1_MASK, o1), 1u32) == 0u32) {
-                addr = addr + 1u32
+                addr = addr + 1u32;
+                when(addr + 1u32 < len) { c1 = gbuf_ld(tid, addr) }
             } else {
                 let c2 = gbuf_ld(tid, addr + 1u32);
                 let o2 = gtag_op(c2);
@@ -611,7 +646,7 @@ fn g_remove_redundant(tid: u32) {
                         rem_n = 3u32
                     }
                 };
-                when(rem_n == 0u32) { addr = addr + 1u32 }
+                when(rem_n == 0u32) { addr = addr + 1u32; c1 = c2 }
             }
         };
         // Converged single shift loop across all active warp lanes!
@@ -633,7 +668,7 @@ fn g_remove_redundant(tid: u32) {
 
 #[inline(never)]
 #[fast_math]
-fn g_mutate_const(tid: u32, v: f32) -> f32 {
+unsafe fn g_mutate_const(tid: u32, v: f32) -> f32 {
     let r = g_rand_bound(tid, 100u32);
     let vf = FastF32 { val: v };
     if(r > 90u32) {
@@ -655,19 +690,20 @@ fn g_mutate_const(tid: u32, v: f32) -> f32 {
 
 #[inline(never)]
 #[fast_math]
-fn g_mutate_at(tid: u32, op_tbl_ptr: u64, addr: u32, n_inputs: u32) -> i32 {
+unsafe fn g_mutate_at(tid: u32, op_tbl_ptr: u64, addr: u32, n_inputs: u32) -> (i32, u32) {
     let len0 = g_get_len(tid);
-    if(addr >= 100u32) { 0i32 }
+    if(addr >= 100u32) { (0i32, 101u32) }
     else {
         let mut bail = 0u32;
         let mtype = if(addr == 0u32) { 2u32 }
             else if(len0 > 90u32) { if(addr == len0) { bail = 1u32; 0u32 } else { 1u32 } }
             else if(addr == len0) { 0u32 }
             else { g_rand_bound(tid, 3u32) };
-        if(bail != 0u32) { 0i32 }
+        if(bail != 0u32) { (0i32, 101u32) }
         else {
             let sat = g_stack_at(tid, addr);
             let mut delta = 0i32;
+            let mut dirty = addr;
             let mut ins_eff = 0i32;
             let mut ins_at = 0u32;
             let mut ins_sz = 0i32;
@@ -683,6 +719,7 @@ fn g_mutate_at(tid: u32, op_tbl_ptr: u64, addr: u32, n_inputs: u32) -> i32 {
                     if(op == OP_PASTE) {
                         let ca = g_find_copy_addr(tid, gtag_idx(c), addr);
                         g_set_len(tid, gbuf_remove(tid, l1, ca));
+                        when(ca < dirty) { dirty = ca };
                         delta = -2i32; ins_eff = 0i32 - se; ins_at = addr - 1u32; ins_sz = new_sz
                     } else {
                         g_set_len(tid, l1);
@@ -719,6 +756,7 @@ fn g_mutate_at(tid: u32, op_tbl_ptr: u64, addr: u32, n_inputs: u32) -> i32 {
                             if(op == OP_PASTE) {
                                 let ca = g_find_copy_addr(tid, gtag_idx(c), addr);
                                 g_set_len(tid, gbuf_remove(tid, len0, ca));
+                                when(ca < dirty) { dirty = ca };
                                 adj_at = addr - 1u32; delta = -1i32;
                                 when(se != 0i32) { ins_eff = 0i32 - se; ins_at = addr; ins_sz = new_sz }
                             } else {
@@ -740,12 +778,17 @@ fn g_mutate_at(tid: u32, op_tbl_ptr: u64, addr: u32, n_inputs: u32) -> i32 {
             };
             // Single converged adjunct COPY insertion + single converged `g_insert_random_at` tail!
             when(adj_cmd != 0u32) {
-                let adj = g_insert_adjunct(tid, adj_cmd, adj_at);
+                let (adj, d_adj) = g_insert_adjunct(tid, adj_cmd, adj_at);
+                when(d_adj < dirty) { dirty = d_adj };
                 delta = delta + (adj as i32);
                 ins_at = ins_at + adj
             };
-            when(ins_eff != 0i32) { delta = delta + g_insert_random_at(tid, op_tbl_ptr, ins_at, ins_eff, ins_sz, n_inputs) };
-            delta
+            when(ins_eff != 0i32) {
+                let (d_ins, d_pos) = g_insert_random_at(tid, op_tbl_ptr, ins_at, ins_eff, ins_sz, n_inputs);
+                when(d_pos < dirty) { dirty = d_pos };
+                delta = delta + d_ins
+            };
+            (delta, dirty)
         }
     }
 }
@@ -758,55 +801,79 @@ fn g_reps_from_pct(pct: u32) -> u32 {
     else if(pct < 98u32) { 10u32 } else if(pct < 99u32) { 11u32 } else { 12u32 }
 }
 
-// Fused warp-converged multi-rep mutation loop:
-//   - Bit-for-bit identical probability (`1/cur_len` per `(r, addr)`) & zero `div.u32` (`mul.hi.u32`)
-//   - Inner scan advances all 32 lanes across `(r, addr)` to their next mutation hit, then ALL active lanes
-//     call `g_mutate_at` TOGETHER in lockstep (~10x fewer serialized warp executions of `g_mutate_at`!)
+// Exact O(1) geometric-skip multi-rep mutation loop:
+//   - Mathematically identical i.i.d. Bernoulli(p = 1/cur_len) hits across `(r, addr in 0..=cur_len)`!
+//   - Replaces O(reps * cur_len) ~250-iteration inner scan with a single 4-instruction SFU `log2` geometric jump (~80x fewer iterations!)
+//   - Tracks `min_dirty` so `g_remove_redundant` skips the untouched already-pruned prefix (and skips 100% when 0 mutations hit!).
 #[inline(always)]
 #[fast_math]
-fn g_mutate_script_reps(tid: u32, op_tbl_ptr: u64, n_inputs: u32, reps: u32, prune: u32) {
+unsafe fn g_mutate_script_reps(tid: u32, op_tbl_ptr: u64, n_inputs: u32, reps: u32, prune: u32) {
     let mut cur_len = g_get_len(tid);
+    let mut min_dirty = 101u32;
     when(cur_len > 0u32 and { reps > 0u32 }) {
         let st_off = g_st_off(tid);
         let mut st = gpu_ld_shared_u32(st_off);
         when(st == 0u32) { st = 2463534242u32 };
         let mut r = 0u32;
         let mut addr = 0i32;
+        let mut cached_len = 0u32;
+        let mut inv_log2_q = 0.0f32;
         while({ r < reps }) {
-            let mut hit = 0u32;
-            while({ r < reps and { hit == 0u32 } }) {
-                if(addr > (cur_len as i32)) {
-                    r = r + 1u32;
-                    addr = 0i32
+            when(addr > (cur_len as i32)) {
+                r = r + 1u32;
+                addr = 0i32
+            };
+            when(r < reps) {
+                let skip: i32 = if(cur_len <= 1u32) {
+                    0i32
                 } else {
+                    when(cur_len != cached_len) {
+                        cached_len = cur_len;
+                        let q = (FastF32 { val: gpu_f32_from_u32(cur_len - 1u32) } / FastF32 { val: gpu_f32_from_u32(cur_len) }).val;
+                        inv_log2_q = gpu_f32_rcp(gpu_f32_log2(q))
+                    };
                     st = int_xor(st, int_shl(st, 13u32));
                     st = int_xor(st, int_shr(st, 17u32));
                     st = int_xor(st, int_shl(st, 5u32));
-                    if(g_bound_u32(st, cur_len) == 0u32) { hit = 1u32 }
-                    else { addr = addr + 1i32 }
+                    let u = (FastF32 { val: gpu_f32_from_u32(st) } * FastF32 { val: 2.3283064365386963e-10f32 }).val;
+                    let sk_f = (FastF32 { val: gpu_f32_log2(u) } * FastF32 { val: inv_log2_q }).val;
+                    if(sk_f >= 65535.0f32) { 65535i32 }
+                    else if(sk_f <= 0.0f32) { 0i32 }
+                    else { gpu_f32_to_i32(sk_f) }
+                };
+                let mut pos = addr + skip;
+                let span = (cur_len + 1u32) as i32;
+                while({ pos >= span and { r < reps } }) {
+                    pos = pos - span;
+                    r = r + 1u32
+                };
+                when(r < reps) {
+                    addr = pos;
+                    gpu_st_shared_u32(st_off, st);
+                    let (delta, d_at) = g_mutate_at(tid, op_tbl_ptr, addr as u32, n_inputs);
+                    when(d_at < min_dirty) { min_dirty = d_at };
+                    st = gpu_ld_shared_u32(st_off);
+                    when(st == 0u32) { st = 2463534242u32 };
+                    cur_len = g_get_len(tid);
+                    when(cur_len == 0u32) { r = reps };
+                    addr = addr + delta;
+                    when(addr < 0i32) { addr = 0i32 };
+                    addr = addr + 1i32
                 }
-            };
-            when(hit != 0u32) {
-                gpu_st_shared_u32(st_off, st);
-                let delta = g_mutate_at(tid, op_tbl_ptr, addr as u32, n_inputs);
-                st = gpu_ld_shared_u32(st_off);
-                when(st == 0u32) { st = 2463534242u32 };
-                cur_len = g_get_len(tid);
-                when(cur_len == 0u32) { r = reps };
-                addr = addr + delta;
-                when(addr < 0i32) { addr = 0i32 };
-                addr = addr + 1i32
             }
         };
         gpu_st_shared_u32(st_off, st)
     };
-    when(prune != 0u32) { g_remove_redundant(tid) }
+    when(prune != 0u32 and { min_dirty <= 100u32 }) {
+        let start = if(min_dirty >= 2u32) { min_dirty - 2u32 } else { 0u32 };
+        g_remove_redundant(tid, start)
+    }
 }
 
 // Zero-temp-buffer in-place stack-safe subtree crossover reading partner directly from L1-cached VRAM!
 #[inline(never)]
 #[fast_math]
-fn g_crossover(tid: u32, p_cmds: u64, ps0: u32, plen: u32) -> u32 {
+unsafe fn g_crossover(tid: u32, p_cmds: u64, ps0: u32, plen: u32) -> u32 {
     let len0 = g_get_len(tid);
     if(len0 == 0u32 or { plen == 0u32 }) { 0u32 }
     else {
@@ -871,7 +938,7 @@ fn g_crossover(tid: u32, p_cmds: u64, ps0: u32, plen: u32) -> u32 {
                             k = k + 1u32
                         };
                         g_set_len(tid, new_len);
-                        g_remove_redundant(tid);
+                        g_remove_redundant(tid, if(my_start >= 2u32) { my_start - 2u32 } else { 0u32 });
                         1u32
                     }
                 }
@@ -881,6 +948,36 @@ fn g_crossover(tid: u32, p_cmds: u64, ps0: u32, plen: u32) -> u32 {
 }
 
 // ---------------------------------------------------------------- Kernel 1: GPU-Resident Initial Colony Builder
+
+// Unpack SMEM genome to global VRAM AND pre-pack 3-bit execution tier into `lens[org]` top 16 bits
+// (`len | (tier << 16)`):
+//   0 = invalid, 1 = ultra-lean 4x (max_sp<=5, <=4 COPY), 2 = mid 4x (max_sp<=8, <=4 COPY),
+//   3 = mid8 4x (max_sp<=8, <=8 COPY), 4 = deep SMEM (max_sp<=24, <=8 COPY), 5 = slow.
+#[inline(always)]
+unsafe fn gbuf_unpack_and_tier(tid: u32, cmds_ptr: u64, cmd_off: u32, len: u32) -> u32 {
+    let mut sp = 0i32;
+    let mut max_sp = 0i32;
+    let mut ok = 1u32;
+    let mut cp = 0u32;
+    let mut k = 0u32;
+    while({ k < len }) {
+        let tag = gbuf_ld(tid, k);
+        let op = gtag_op(tag);
+        when(sp < g_op_min_stack(op)) { ok = 0u32 };
+        sp = sp + g_op_se(op);
+        when(sp > max_sp) { max_sp = sp };
+        when(op == OP_COPY) { cp = cp + 1u32 };
+        gpu_st_global_u64(cmds_ptr, (cmd_off + k) as u64, gbuf_unpack(tid, tag));
+        k = k + 1u32
+    };
+    let tier = if(ok == 0u32 or { sp <= 0i32 } or { len == 0u32 } or { len > 100u32 }) { 0u32 }
+        else if(max_sp <= 5i32 and { cp <= 4u32 }) { 1u32 }
+        else if(max_sp <= 8i32 and { cp <= 4u32 }) { 2u32 }
+        else if(max_sp <= 8i32 and { cp <= 8u32 }) { 3u32 }
+        else if(max_sp <= 16i32 and { cp <= 8u32 }) { 4u32 }
+        else { 5u32 };
+    int_or(len, int_shl(tier, 16u32))
+}
 
 #[gpu_kernel]
 #[launch_bounds(32, 11)]
@@ -898,6 +995,7 @@ pub fn beagle_init_colony(
     n_inputs: u32,
     max_cmds: u32
 ) {
+    unsafe {
     let tid = gpu_tid_x();
     let bid = gpu_bid_x();
     let org = int_shl(bid, 5u32) + tid;
@@ -947,7 +1045,7 @@ pub fn beagle_init_colony(
             stk = stk - 1i32
         };
         g_set_len(tid, cur_len);
-        g_remove_redundant(tid);
+        g_remove_redundant(tid, 0u32);
         let fl = g_get_len(tid);
         len = if(fl > 100u32) { 100u32 } else if(fl == 0u32) { gbuf_st(tid, 0u32, g_rand_load_or_const(tid, n_inputs)); 1u32 } else { fl }
     };
@@ -956,16 +1054,13 @@ pub fn beagle_init_colony(
     when(active) {
         if(len > 0u32 and { cmd_off + len <= max_cmds }) {
             gpu_st_global_u32(offsets_ptr, org as u64, cmd_off);
-            gpu_st_global_u32(lens_ptr, org as u64, len);
-            let mut k = 0u32;
-            while({ k < len }) {
-                gpu_st_global_u64(cmds_ptr, (cmd_off + k) as u64, gbuf_unpack(tid, gbuf_ld(tid, k)));
-                k = k + 1u32
-            }
+            let packed_len = gbuf_unpack_and_tier(tid, cmds_ptr, cmd_off, len);
+            gpu_st_global_u32(lens_ptr, org as u64, packed_len)
         } else {
             gpu_st_global_u32(offsets_ptr, org as u64, 0u32);
             gpu_st_global_u32(lens_ptr, org as u64, 0u32)
         }
+    }
     }
 }
 
@@ -976,102 +1071,53 @@ pub fn beagle_init_colony(
 //   832  .. 1248 : block-reduction scratch & correlation means
 
 const SMEM_TIER: u32  = 808u32;
-const SMEM_WA: u32    = 832u32;
-const SMEM_WB: u32    = 896u32;
-const SMEM_WC: u32    = 960u32;
-const SMEM_WD: u32    = 1024u32;
-const SMEM_WE: u32    = 1088u32;
-const SMEM_WF: u32    = 1152u32;
-const SMEM_MEANS: u32 = 1216u32;
+const SMEM_WA: u32     = 832u32;
+const SMEM_WB: u32     = 896u32;
+const SMEM_WC: u32     = 960u32;
+const SMEM_WD: u32     = 1024u32;
+const SMEM_MEANS: u32  = 1216u32;
+// Compact 4-warp layout for `4x` kernels (`#[smem(9216)]` = 9.0 KB -> 10 blks/SM on RTX 3080, ZERO overlap!):
+//   816..879  : WA/WB/WC/WD (4 warps x 4B each = 64B)
+//   880..903  : MEANS (24B)
+//   960..1023 : SMEM_CLIP_K (4 warps x 4 keys x 4B = 64B)
+//  1024..9215 : SMEM_CLIP (4 slots x 4 exps x 128 thr x 4B = 8192B)
+const SMEM4_WA: u32    = 816u32;
+const SMEM4_MEANS: u32 = 880u32;
+const SMEM_CLIP_K: u32 = 960u32;
+const SMEM_CLIP: u32   = 1024u32;
 
-// 1-Barrier Warp-Parallel Organism Load & Pre-Scan (~20 cycles total for len 1..100, ZERO extra `__syncthreads()`!):
-// All 128 threads (`4 warps`, `bdim >= 128 >= MAX_SCRIPT_LEN=100`) load `cmds[0..n_cmds]` in 1 step, run 5-step
-// `shfl.up` prefix scan + `shfl.down` max/min/sum inside warps 0..3, publish 4 warp summaries before the single
-// load barrier, and every thread combines the 4 summaries in 6 ALU ops!
+// Direct coalesced SMEM load (ZERO warp prefix-scan / shuffles — tier is pre-packed in `lens[org] >> 16`!).
 #[inline(always)]
-fn warp_reduce_max_i32(mut v: i32) -> i32 {
-    let a = gpu_shfl_down_u32(v as u32, 16u32) as i32; when(a > v) { v = a };
-    let b = gpu_shfl_down_u32(v as u32, 8u32) as i32;  when(b > v) { v = b };
-    let c = gpu_shfl_down_u32(v as u32, 4u32) as i32;  when(c > v) { v = c };
-    let d = gpu_shfl_down_u32(v as u32, 2u32) as i32;  when(d > v) { v = d };
-    let e = gpu_shfl_down_u32(v as u32, 1u32) as i32;  when(e > v) { v = e };
-    v
+unsafe fn gpu_smem_load_cmds(cmds_ptr: u64, s0: u32, n_cmds: u32, need_smem: Bool, tid: u32) {
+    when(need_smem) {
+        when(tid < n_cmds and { n_cmds <= 100u32 }) {
+            gpu_st_shared_u64(int_shl(tid, 3u32), gpu_ld_global_u64(cmds_ptr, (s0 + tid) as u64))
+        };
+        when(tid == 0u32 and { n_cmds <= 100u32 }) {
+            gpu_st_shared_u32(int_shl(n_cmds, 3u32), OP_END)
+        };
+        gpu_syncthreads()
+    }
 }
 
+// Same as `gpu_smem_load_cmds` + clears the 16 per-warp SMEM clip-key u32s (`9024..9087`) before the barrier!
 #[inline(always)]
-fn warp_reduce_min_i32(mut v: i32) -> i32 {
-    let a = gpu_shfl_down_u32(v as u32, 16u32) as i32; when(a < v) { v = a };
-    let b = gpu_shfl_down_u32(v as u32, 8u32) as i32;  when(b < v) { v = b };
-    let c = gpu_shfl_down_u32(v as u32, 4u32) as i32;  when(c < v) { v = c };
-    let d = gpu_shfl_down_u32(v as u32, 2u32) as i32;  when(d < v) { v = d };
-    let e = gpu_shfl_down_u32(v as u32, 1u32) as i32;  when(e < v) { v = e };
-    v
-}
-
-#[inline(always)]
-fn gpu_smem_load_and_tier(cmds_ptr: u64, s0: u32, n_cmds: u32, tid: u32, lane: u32, wid: u32) -> u32 {
-    let in_cmd = tid < n_cmds and { n_cmds <= 100u32 };
-    let mut op = OP_END;
-    when(in_cmd) {
-        let cmd = gpu_ld_global_u64(cmds_ptr, (s0 + tid) as u64);
-        gpu_st_shared_u64(int_shl(tid, 3u32), cmd);
-        op = int_and(cmd as u32, 31u32)
+unsafe fn gpu_smem_load_cmds_clip(cmds_ptr: u64, s0: u32, n_cmds: u32, tid: u32) {
+    when(tid < n_cmds and { n_cmds <= 100u32 }) {
+        gpu_st_shared_u64(int_shl(tid, 3u32), gpu_ld_global_u64(cmds_ptr, (s0 + tid) as u64))
     };
-    when(tid == 0u32 and { n_cmds <= 100u32 }) { gpu_st_shared_u32(int_shl(n_cmds, 3u32), OP_END) };
-
-    let se = if(in_cmd) { g_op_se(op) } else { 0i32 };
-    let mut wsp = se as u32;
-    let s1 = gpu_shfl_up_u32(wsp, 1u32);  when(lane >= 1u32)  { wsp = wsp + s1 };
-    let s2 = gpu_shfl_up_u32(wsp, 2u32);  when(lane >= 2u32)  { wsp = wsp + s2 };
-    let s4 = gpu_shfl_up_u32(wsp, 4u32);  when(lane >= 4u32)  { wsp = wsp + s4 };
-    let s8 = gpu_shfl_up_u32(wsp, 8u32);  when(lane >= 8u32)  { wsp = wsp + s8 };
-    let s16 = gpu_shfl_up_u32(wsp, 16u32); when(lane >= 16u32) { wsp = wsp + s16 };
-    let sp_i = wsp as i32;
-    let tot_se = gpu_shfl_idx_u32(wsp, 31u32) as i32;
-    let mx_sp = warp_reduce_max_i32(if(in_cmd) { sp_i } else { -99i32 });
-    let mn_pre = warp_reduce_min_i32(if(in_cmd) { (sp_i - se) - g_op_min_stack(op) } else { 99i32 });
-    let tot_cp = warp_reduce_sum_u32(if(in_cmd and { op == OP_COPY }) { 1u32 } else { 0u32 });
-    when(wid < 4u32 and { lane == 0u32 }) {
-        let woff = int_shl(wid, 2u32);
-        gpu_st_shared_u32(SMEM_WA + woff, tot_se as u32);
-        gpu_st_shared_u32(SMEM_WB + woff, mx_sp as u32);
-        gpu_st_shared_u32(SMEM_WC + woff, mn_pre as u32);
-        gpu_st_shared_u32(SMEM_WD + woff, tot_cp)
+    when(tid == 0u32 and { n_cmds <= 100u32 }) {
+        gpu_st_shared_u32(int_shl(n_cmds, 3u32), OP_END)
     };
-    gpu_syncthreads();
-
-    let t0 = gpu_ld_shared_u32(SMEM_WA) as i32;
-    let t1 = gpu_ld_shared_u32(SMEM_WA + 4u32) as i32;
-    let t2 = gpu_ld_shared_u32(SMEM_WA + 8u32) as i32;
-    let t3 = gpu_ld_shared_u32(SMEM_WA + 12u32) as i32;
-    let b1 = t0;
-    let b2 = b1 + t1;
-    let b3 = b2 + t2;
-    let end_sp = b3 + t3;
-    let m0 = gpu_ld_shared_u32(SMEM_WB) as i32;
-    let m1 = b1 + (gpu_ld_shared_u32(SMEM_WB + 4u32) as i32);
-    let m2 = b2 + (gpu_ld_shared_u32(SMEM_WB + 8u32) as i32);
-    let m3 = b3 + (gpu_ld_shared_u32(SMEM_WB + 12u32) as i32);
-    let max_sp = if(m0 > m1) { m0 } else { m1 };
-    let max_sp2 = if(m2 > m3) { m2 } else { m3 };
-    let max_all = if(max_sp > max_sp2) { max_sp } else { max_sp2 };
-    let p0 = gpu_ld_shared_u32(SMEM_WC) as i32;
-    let p1 = b1 + (gpu_ld_shared_u32(SMEM_WC + 4u32) as i32);
-    let p2 = b2 + (gpu_ld_shared_u32(SMEM_WC + 8u32) as i32);
-    let p3 = b3 + (gpu_ld_shared_u32(SMEM_WC + 12u32) as i32);
-    let ok = n_cmds > 0u32 and { n_cmds <= 100u32 } and { p0 >= 0i32 } and { p1 >= 0i32 }
-        and { p2 >= 0i32 } and { p3 >= 0i32 } and { end_sp > 0i32 };
-    let cp = gpu_ld_shared_u32(SMEM_WD) + gpu_ld_shared_u32(SMEM_WD + 4u32)
-        + gpu_ld_shared_u32(SMEM_WD + 8u32) + gpu_ld_shared_u32(SMEM_WD + 12u32);
-    if(not(ok)) { 0u32 }
-    else if(max_all <= 8i32 and { cp <= 4u32 }) { 1u32 }
-    else if(max_all <= 8i32 and { cp <= 8u32 }) { 2u32 }
-    else { 3u32 }
+    when(tid < 16u32) {
+        gpu_st_shared_u32(SMEM_CLIP_K + int_shl(tid, 2u32), 0u32)
+    };
+    gpu_syncthreads()
 }
 
 #[inline(never)]
 #[fast_math]
-fn gpu_eval_vm_slow(cmds_ptr: u64, s0_off: u32, n_cmds: u32, inputs_ptr: u64, tid: u32, n_exps: u32) -> f32 {
+unsafe fn gpu_eval_vm_slow(cmds_ptr: u64, s0_off: u32, n_cmds: u32, inputs_ptr: u64, tid: u32, n_exps: u32) -> f32 {
     let mut stack = [0.0f32; 48];
     let mut sp = 0u32;
     let mut clip_k = [0u32; 16];
@@ -1184,137 +1230,13 @@ fn gpu_eval_vm_slow(cmds_ptr: u64, s0_off: u32, n_cmds: u32, inputs_ptr: u64, ti
     if(bad != 0u32 or { sp == 0u32 }) { gpu_f32_from_bits(2143289344u32) } else { stack[0] }
 }
 
-// Zero-`.local` 2x-ILP 8-clip register fallback for Tier-2 organisms (`max_sp <= 8, 5 <= max_cp <= 8`):
-// Reads bytecode from L1-cached global memory so caller kernels keep tight per-kernel `#[smem(2048)]` & low reg count!
-// Eliminates the 6.5x `Score 4ms -> 26ms` cliff on late-gen multi-COPY trees without touching `.local`!
-#[inline(never)]
-#[fast_math]
-#[uniform]
-fn gpu_eval_vm_mid2(cmds_ptr: u64, s0_off: u32, n_cmds: u32, inputs_ptr: u64, e0: u32, e1: u32, n_exps: u32) -> u64 {
-    let (mut a0, mut a1, mut a2, mut a3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-    let (mut a4, mut a5, mut a6, mut a7) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-    let (mut b0, mut b1, mut b2, mut b3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-    let (mut b4, mut b5, mut b6, mut b7) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-    let (mut c0_k, mut c1_k, mut c2_k, mut c3_k) = (0u32, 0u32, 0u32, 0u32);
-    let (mut c4_k, mut c5_k, mut c6_k, mut c7_k) = (0u32, 0u32, 0u32, 0u32);
-    let (mut c0_a, mut c1_a, mut c2_a, mut c3_a) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-    let (mut c4_a, mut c5_a, mut c6_a, mut c7_a) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-    let (mut c0_b, mut c1_b, mut c2_b, mut c3_b) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-    let (mut c4_b, mut c5_b, mut c6_b, mut c7_b) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-
-    let mut pc = 0u32;
-    while({ pc < n_cmds }) {
-        let cmd = gpu_ld_global_u64(cmds_ptr, (s0_off + pc) as u64);
-        let lo = cmd as u32;
-        let op = int_and(lo, 31u32);
-        pc = pc + 1u32;
-        if(op == OP_LOAD) {
-            let base = int_shr(lo, 8u32) * n_exps;
-            let xa = gpu_ld_global_f32(inputs_ptr, (base + e0) as u64);
-            let xb = gpu_ld_global_f32(inputs_ptr, (base + e1) as u64);
-            a7 = a6; a6 = a5; a5 = a4; a4 = a3; a3 = a2; a2 = a1; a1 = a0; a0 = xa;
-            b7 = b6; b6 = b5; b5 = b4; b4 = b3; b3 = b2; b2 = b1; b1 = b0; b0 = xb
-        } else if(op == OP_CONST) {
-            let x = gpu_f32_from_bits(int_shr(cmd, 32u64) as u32);
-            a7 = a6; a6 = a5; a5 = a4; a4 = a3; a3 = a2; a2 = a1; a1 = a0; a0 = x;
-            b7 = b6; b6 = b5; b5 = b4; b4 = b3; b3 = b2; b2 = b1; b1 = b0; b0 = x
-        } else if(op == OP_ADD) {
-            a0 = (FastF32 { val: a1 } + FastF32 { val: a0 }).val; a1 = a2; a2 = a3; a3 = a4; a4 = a5; a5 = a6; a6 = a7;
-            b0 = (FastF32 { val: b1 } + FastF32 { val: b0 }).val; b1 = b2; b2 = b3; b3 = b4; b4 = b5; b5 = b6; b6 = b7
-        } else if(op == OP_SUB) {
-            a0 = (FastF32 { val: a1 } - FastF32 { val: a0 }).val; a1 = a2; a2 = a3; a3 = a4; a4 = a5; a5 = a6; a6 = a7;
-            b0 = (FastF32 { val: b1 } - FastF32 { val: b0 }).val; b1 = b2; b2 = b3; b3 = b4; b4 = b5; b5 = b6; b6 = b7
-        } else if(op == OP_MUL) {
-            a0 = (FastF32 { val: a1 } * FastF32 { val: a0 }).val; a1 = a2; a2 = a3; a3 = a4; a4 = a5; a5 = a6; a6 = a7;
-            b0 = (FastF32 { val: b1 } * FastF32 { val: b0 }).val; b1 = b2; b2 = b3; b3 = b4; b4 = b5; b5 = b6; b6 = b7
-        } else if(op == OP_DIV) {
-            a0 = (FastF32 { val: a1 } / FastF32 { val: a0 }).val; a1 = a2; a2 = a3; a3 = a4; a4 = a5; a5 = a6; a6 = a7;
-            b0 = (FastF32 { val: b1 } / FastF32 { val: b0 }).val; b1 = b2; b2 = b3; b3 = b4; b4 = b5; b5 = b6; b6 = b7
-        } else if(op == OP_DUP) {
-            a7 = a6; a6 = a5; a5 = a4; a4 = a3; a3 = a2; a2 = a1; a1 = a0;
-            b7 = b6; b6 = b5; b5 = b4; b4 = b3; b3 = b2; b2 = b1; b1 = b0
-        } else if(op == OP_DEL) {
-            a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5; a5 = a6; a6 = a7;
-            b0 = b1; b1 = b2; b2 = b3; b3 = b4; b4 = b5; b5 = b6; b6 = b7
-        } else if(op == OP_SWAP) {
-            let ta = a0; a0 = a1; a1 = ta;
-            let tb = b0; b0 = b1; b1 = tb
-        } else if(op == OP_SIGN) {
-            a0 = (FastF32 { val: 0.0f32 } - FastF32 { val: a0 }).val;
-            b0 = (FastF32 { val: 0.0f32 } - FastF32 { val: b0 }).val
-        } else if(op == OP_SQUARE) {
-            let fa = FastF32 { val: a0 }; a0 = (fa * fa).val;
-            let fb = FastF32 { val: b0 }; b0 = (fb * fb).val
-        } else if(op == OP_CUBE) {
-            let fa = FastF32 { val: a0 }; a0 = (fa * fa * fa).val;
-            let fb = FastF32 { val: b0 }; b0 = (fb * fb * fb).val
-        } else if(op == OP_SQRT) {
-            a0 = FastF32 { val: a0 }.sqrt().val;
-            b0 = FastF32 { val: b0 }.sqrt().val
-        } else if(op == OP_CBRT) {
-            a0 = gpu_cbrt_f32(FastF32 { val: a0 }).val;
-            b0 = gpu_cbrt_f32(FastF32 { val: b0 }).val
-        } else if(op == OP_LN) {
-            a0 = gpu_ln_f32(FastF32 { val: a0 }).val;
-            b0 = gpu_ln_f32(FastF32 { val: b0 }).val
-        } else if(op == OP_SIN) {
-            a0 = gpu_f32_sin(a0); b0 = gpu_f32_sin(b0)
-        } else if(op == OP_COS) {
-            a0 = gpu_f32_cos(a0); b0 = gpu_f32_cos(b0)
-        } else if(op == OP_TAN) {
-            a0 = (FastF32 { val: gpu_f32_sin(a0) } / FastF32 { val: gpu_f32_cos(a0) }).val;
-            b0 = (FastF32 { val: gpu_f32_sin(b0) } / FastF32 { val: gpu_f32_cos(b0) }).val
-        } else if(op == OP_ARCSIN) {
-            a0 = gpu_asin_f32(FastF32 { val: a0 }).val; b0 = gpu_asin_f32(FastF32 { val: b0 }).val
-        } else if(op == OP_ARCCOS) {
-            a0 = gpu_acos_f32(FastF32 { val: a0 }).val; b0 = gpu_acos_f32(FastF32 { val: b0 }).val
-        } else if(op == OP_ARCTAN) {
-            a0 = gpu_atan_f32(FastF32 { val: a0 }).val; b0 = gpu_atan_f32(FastF32 { val: b0 }).val
-        } else if(op == OP_TANH) {
-            a0 = gpu_tanh_f32(FastF32 { val: a0 }).val; b0 = gpu_tanh_f32(FastF32 { val: b0 }).val
-        } else if(op == OP_EXP) {
-            a0 = gpu_exp_f32(FastF32 { val: a0 }).val; b0 = gpu_exp_f32(FastF32 { val: b0 }).val
-        } else if(op == OP_POW) {
-            a0 = gpu_f32_exp2((FastF32 { val: a0 } * FastF32 { val: gpu_f32_log2(a1) }).val);
-            a1 = a2; a2 = a3; a3 = a4; a4 = a5; a5 = a6; a6 = a7;
-            b0 = gpu_f32_exp2((FastF32 { val: b0 } * FastF32 { val: gpu_f32_log2(b1) }).val);
-            b1 = b2; b2 = b3; b3 = b4; b4 = b5; b5 = b6; b6 = b7
-        } else if(op == OP_COPY) {
-            let key = int_shr(lo, 8u32) + 1u32;
-            if(c0_k == 0u32) { c0_k = key; c0_a = a0; c0_b = b0 }
-            else if(c1_k == 0u32) { c1_k = key; c1_a = a0; c1_b = b0 }
-            else if(c2_k == 0u32) { c2_k = key; c2_a = a0; c2_b = b0 }
-            else if(c3_k == 0u32) { c3_k = key; c3_a = a0; c3_b = b0 }
-            else if(c4_k == 0u32) { c4_k = key; c4_a = a0; c4_b = b0 }
-            else if(c5_k == 0u32) { c5_k = key; c5_a = a0; c5_b = b0 }
-            else if(c6_k == 0u32) { c6_k = key; c6_a = a0; c6_b = b0 }
-            else { c7_k = key; c7_a = a0; c7_b = b0 }
-        } else when(op == OP_PASTE) {
-            let key = int_shr(lo, 8u32) + 1u32;
-            let mut va = gpu_f32_from_bits(2143289344u32);
-            let mut vb = va;
-            if(c0_k == key) { c0_k = 0u32; va = c0_a; vb = c0_b }
-            else if(c1_k == key) { c1_k = 0u32; va = c1_a; vb = c1_b }
-            else if(c2_k == key) { c2_k = 0u32; va = c2_a; vb = c2_b }
-            else if(c3_k == key) { c3_k = 0u32; va = c3_a; vb = c3_b }
-            else if(c4_k == key) { c4_k = 0u32; va = c4_a; vb = c4_b }
-            else if(c5_k == key) { c5_k = 0u32; va = c5_a; vb = c5_b }
-            else if(c6_k == key) { c6_k = 0u32; va = c6_a; vb = c6_b }
-            else if(c7_k == key) { c7_k = 0u32; va = c7_a; vb = c7_b } else { () };
-            a7 = a6; a6 = a5; a5 = a4; a4 = a3; a3 = a2; a2 = a1; a1 = a0; a0 = va;
-            b7 = b6; b6 = b5; b5 = b4; b4 = b3; b3 = b2; b2 = b1; b1 = b0; b0 = vb
-        }
-    };
-    int_or(gpu_f32_bits(a0) as u64, int_shl(gpu_f32_bits(b0) as u64, 32u64))
-}
-
 // 1x-ILP Single-Experiment-Per-Thread zero-`.local`, ZERO-`sp`-check register-TOS VM (8-deep TOS, 8-slot clip).
 #[inline(always)]
 #[fast_math]
-fn gpu_eval_smem_vm1(tier: u32, cmds_ptr: u64, s0_off: u32, n_cmds: u32, inputs_ptr: u64, e0: u32, n_exps: u32) -> f32 {
+unsafe fn gpu_eval_smem_vm1(tier: u32, cmds_ptr: u64, s0_off: u32, n_cmds: u32, inputs_ptr: u64, e0: u32, n_exps: u32) -> f32 {
     if(tier == 0u32) {
         gpu_f32_from_bits(2143289344u32)
-    } else if(tier == 3u32) {
+    } else if(tier >= 4u32) {
         gpu_eval_vm_slow(cmds_ptr, s0_off, n_cmds, inputs_ptr, e0, n_exps)
     } else {
     let (mut a0, mut a1, mut a2, mut a3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
@@ -1437,11 +1359,11 @@ fn gpu_eval_smem_vm1(tier: u32, cmds_ptr: u64, s0_off: u32, n_cmds: u32, inputs_
 // 2x-ILP Dual-Experiment-Per-Thread zero-`.local`, ZERO-`sp`-check register-TOS VM (8-deep TOS, 8-slot clip)!
 #[inline(always)]
 #[fast_math]
-fn gpu_eval_smem_vm2(tier: u32, cmds_ptr: u64, s0_off: u32, n_cmds: u32, inputs_ptr: u64, e0: u32, e1: u32, n_exps: u32) -> (f32, f32) {
+unsafe fn gpu_eval_smem_vm2(tier: u32, cmds_ptr: u64, s0_off: u32, n_cmds: u32, inputs_ptr: u64, e0: u32, e1: u32, n_exps: u32) -> (f32, f32) {
     if(tier == 0u32) {
         let nan = gpu_f32_from_bits(2143289344u32);
         (nan, nan)
-    } else if(tier == 3u32) {
+    } else if(tier >= 4u32) {
         (gpu_eval_vm_slow(cmds_ptr, s0_off, n_cmds, inputs_ptr, e0, n_exps),
          gpu_eval_vm_slow(cmds_ptr, s0_off, n_cmds, inputs_ptr, e1, n_exps))
     } else {
@@ -1594,32 +1516,223 @@ fn gpu_eval_smem_vm2(tier: u32, cmds_ptr: u64, s0_off: u32, n_cmds: u32, inputs_
     }
 }
 
-// 4x-ILP Quad-Experiment-Per-Thread zero-`.local`, ZERO-`sp`-check register-TOS VM!
-// Smart 4-tier pre-scanned dispatch:
-//   tier 0: invalid -> immediate NaN (0 VM cycles)
-//   tier 1: 4x ILP 8-TOS 4-clip straight-line direct-threaded VM (ZERO `sp >= 8` branches!)
-//   tier 2: 2x zero-`.local` 8-clip `gpu_eval_vm_mid2` (eliminates the 6.5x cliff on 5..8 COPY trees!)
-//   tier 3: 4x `gpu_eval_vm_slow` (only for rare >8 stack depth or >8 live COPY keys)
+// Ultra-lean 4x-ILP zero-`.local`, ZERO-call, ZERO-clip 5-deep register-TOS VM (`tier == 1: max_sp <= 5, 0 COPY/PASTE`).
+// Specialized for `n_exps == 512, bdim == 128`: `OP_LOAD` uses 1 shift + 4 constant-offset `[p + {0,512,1024,1536}]` loads!
 #[inline(always)]
 #[fast_math]
-fn gpu_eval_smem_vm4(
-    tier: u32, cmds_ptr: u64, s0_off: u32, n_cmds: u32, inputs_ptr: u64,
-    e0: u32, e1: u32, e2: u32, e3: u32, n_exps: u32
-) -> (f32, f32, f32, f32) {
-    if(tier == 0u32) {
-        let nan = gpu_f32_from_bits(2143289344u32);
-        (nan, nan, nan, nan)
-    } else if(tier == 2u32) {
-        let p01 = gpu_eval_vm_mid2(cmds_ptr, s0_off, n_cmds, inputs_ptr, e0, e1, n_exps);
-        let p23 = gpu_eval_vm_mid2(cmds_ptr, s0_off, n_cmds, inputs_ptr, e2, e3, n_exps);
-        (gpu_f32_from_bits(p01 as u32), gpu_f32_from_bits(int_shr(p01, 32u64) as u32),
-         gpu_f32_from_bits(p23 as u32), gpu_f32_from_bits(int_shr(p23, 32u64) as u32))
-    } else if(tier == 3u32) {
-        (gpu_eval_vm_slow(cmds_ptr, s0_off, n_cmds, inputs_ptr, e0, n_exps),
-         gpu_eval_vm_slow(cmds_ptr, s0_off, n_cmds, inputs_ptr, e1, n_exps),
-         gpu_eval_vm_slow(cmds_ptr, s0_off, n_cmds, inputs_ptr, e2, n_exps),
-         gpu_eval_vm_slow(cmds_ptr, s0_off, n_cmds, inputs_ptr, e3, n_exps))
-    } else {
+unsafe fn gpu_eval_smem_vm4_lean5(inputs_ptr: u64, tid: u32) -> (f32, f32, f32, f32) {
+    let in_ptr_t = inputs_ptr + ((tid as u64) * 4u64);
+    let (mut a0, mut a1, mut a2, mut a3, mut a4) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut b0, mut b1, mut b2, mut b3, mut b4) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut c0, mut c1, mut c2, mut c3, mut c4) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut d0, mut d1, mut d2, mut d3, mut d4) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
+
+    let mut off = 0u32;
+    let mut lo = gpu_ld_shared_u32(0u32);
+    while({ int_and(lo, 31u32) != OP_END }) {
+        let op = int_and(lo, 31u32);
+        if(op == OP_LOAD) {
+            let p = in_ptr_t + (int_shl(int_shr(lo, 8u32), 11u32) as u64);
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            let xa = gpu_ld_global_f32(p, 0u64);
+            let xb = gpu_ld_global_f32(p, 128u64);
+            let xc = gpu_ld_global_f32(p, 256u64);
+            let xd = gpu_ld_global_f32(p, 384u64);
+            a4 = a3; a3 = a2; a2 = a1; a1 = a0; a0 = xa;
+            b4 = b3; b3 = b2; b2 = b1; b1 = b0; b0 = xb;
+            c4 = c3; c3 = c2; c2 = c1; c1 = c0; c0 = xc;
+            d4 = d3; d3 = d2; d2 = d1; d1 = d0; d0 = xd
+        } else if(op == OP_CONST) {
+            let x = gpu_ld_shared_f32(off + 4u32);
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a4 = a3; a3 = a2; a2 = a1; a1 = a0; a0 = x;
+            b4 = b3; b3 = b2; b2 = b1; b1 = b0; b0 = x;
+            c4 = c3; c3 = c2; c2 = c1; c1 = c0; c0 = x;
+            d4 = d3; d3 = d2; d2 = d1; d1 = d0; d0 = x
+        } else if(op == OP_ADD) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a0 = (FastF32 { val: a1 } + FastF32 { val: a0 }).val; a1 = a2; a2 = a3; a3 = a4;
+            b0 = (FastF32 { val: b1 } + FastF32 { val: b0 }).val; b1 = b2; b2 = b3; b3 = b4;
+            c0 = (FastF32 { val: c1 } + FastF32 { val: c0 }).val; c1 = c2; c2 = c3; c3 = c4;
+            d0 = (FastF32 { val: d1 } + FastF32 { val: d0 }).val; d1 = d2; d2 = d3; d3 = d4
+        } else if(op == OP_SUB) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a0 = (FastF32 { val: a1 } - FastF32 { val: a0 }).val; a1 = a2; a2 = a3; a3 = a4;
+            b0 = (FastF32 { val: b1 } - FastF32 { val: b0 }).val; b1 = b2; b2 = b3; b3 = b4;
+            c0 = (FastF32 { val: c1 } - FastF32 { val: c0 }).val; c1 = c2; c2 = c3; c3 = c4;
+            d0 = (FastF32 { val: d1 } - FastF32 { val: d0 }).val; d1 = d2; d2 = d3; d3 = d4
+        } else if(op == OP_MUL) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a0 = (FastF32 { val: a1 } * FastF32 { val: a0 }).val; a1 = a2; a2 = a3; a3 = a4;
+            b0 = (FastF32 { val: b1 } * FastF32 { val: b0 }).val; b1 = b2; b2 = b3; b3 = b4;
+            c0 = (FastF32 { val: c1 } * FastF32 { val: c0 }).val; c1 = c2; c2 = c3; c3 = c4;
+            d0 = (FastF32 { val: d1 } * FastF32 { val: d0 }).val; d1 = d2; d2 = d3; d3 = d4
+        } else if(op == OP_DIV) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a0 = (FastF32 { val: a1 } / FastF32 { val: a0 }).val; a1 = a2; a2 = a3; a3 = a4;
+            b0 = (FastF32 { val: b1 } / FastF32 { val: b0 }).val; b1 = b2; b2 = b3; b3 = b4;
+            c0 = (FastF32 { val: c1 } / FastF32 { val: c0 }).val; c1 = c2; c2 = c3; c3 = c4;
+            d0 = (FastF32 { val: d1 } / FastF32 { val: d0 }).val; d1 = d2; d2 = d3; d3 = d4
+        } else if(op == OP_DUP) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a4 = a3; a3 = a2; a2 = a1; a1 = a0;
+            b4 = b3; b3 = b2; b2 = b1; b1 = b0;
+            c4 = c3; c3 = c2; c2 = c1; c1 = c0;
+            d4 = d3; d3 = d2; d2 = d1; d1 = d0
+        } else if(op == OP_DEL) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a0 = a1; a1 = a2; a2 = a3; a3 = a4;
+            b0 = b1; b1 = b2; b2 = b3; b3 = b4;
+            c0 = c1; c1 = c2; c2 = c3; c3 = c4;
+            d0 = d1; d1 = d2; d2 = d3; d3 = d4
+        } else if(op == OP_SWAP) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            let ta = a0; a0 = a1; a1 = ta;
+            let tb = b0; b0 = b1; b1 = tb;
+            let tc = c0; c0 = c1; c1 = tc;
+            let td = d0; d0 = d1; d1 = td
+        } else if(op == OP_SIGN) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a0 = (FastF32 { val: 0.0f32 } - FastF32 { val: a0 }).val;
+            b0 = (FastF32 { val: 0.0f32 } - FastF32 { val: b0 }).val;
+            c0 = (FastF32 { val: 0.0f32 } - FastF32 { val: c0 }).val;
+            d0 = (FastF32 { val: 0.0f32 } - FastF32 { val: d0 }).val
+        } else if(op == OP_SQUARE) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            let fa = FastF32 { val: a0 }; a0 = (fa * fa).val;
+            let fb = FastF32 { val: b0 }; b0 = (fb * fb).val;
+            let fc = FastF32 { val: c0 }; c0 = (fc * fc).val;
+            let fd = FastF32 { val: d0 }; d0 = (fd * fd).val
+        } else if(op == OP_CUBE) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            let fa = FastF32 { val: a0 }; a0 = (fa * fa * fa).val;
+            let fb = FastF32 { val: b0 }; b0 = (fb * fb * fb).val;
+            let fc = FastF32 { val: c0 }; c0 = (fc * fc * fc).val;
+            let fd = FastF32 { val: d0 }; d0 = (fd * fd * fd).val
+        } else if(op == OP_SQRT) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a0 = FastF32 { val: a0 }.sqrt().val;
+            b0 = FastF32 { val: b0 }.sqrt().val;
+            c0 = FastF32 { val: c0 }.sqrt().val;
+            d0 = FastF32 { val: d0 }.sqrt().val
+        } else if(op == OP_CBRT) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a0 = gpu_cbrt_f32(FastF32 { val: a0 }).val;
+            b0 = gpu_cbrt_f32(FastF32 { val: b0 }).val;
+            c0 = gpu_cbrt_f32(FastF32 { val: c0 }).val;
+            d0 = gpu_cbrt_f32(FastF32 { val: d0 }).val
+        } else if(op == OP_LN) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a0 = gpu_ln_f32(FastF32 { val: a0 }).val;
+            b0 = gpu_ln_f32(FastF32 { val: b0 }).val;
+            c0 = gpu_ln_f32(FastF32 { val: c0 }).val;
+            d0 = gpu_ln_f32(FastF32 { val: d0 }).val
+        } else if(op == OP_SIN) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a0 = gpu_f32_sin(a0);
+            b0 = gpu_f32_sin(b0);
+            c0 = gpu_f32_sin(c0);
+            d0 = gpu_f32_sin(d0)
+        } else if(op == OP_COS) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a0 = gpu_f32_cos(a0);
+            b0 = gpu_f32_cos(b0);
+            c0 = gpu_f32_cos(c0);
+            d0 = gpu_f32_cos(d0)
+        } else if(op == OP_TAN) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a0 = (FastF32 { val: gpu_f32_sin(a0) } / FastF32 { val: gpu_f32_cos(a0) }).val;
+            b0 = (FastF32 { val: gpu_f32_sin(b0) } / FastF32 { val: gpu_f32_cos(b0) }).val;
+            c0 = (FastF32 { val: gpu_f32_sin(c0) } / FastF32 { val: gpu_f32_cos(c0) }).val;
+            d0 = (FastF32 { val: gpu_f32_sin(d0) } / FastF32 { val: gpu_f32_cos(d0) }).val
+        } else if(op == OP_ARCSIN) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a0 = gpu_asin_f32(FastF32 { val: a0 }).val;
+            b0 = gpu_asin_f32(FastF32 { val: b0 }).val;
+            c0 = gpu_asin_f32(FastF32 { val: c0 }).val;
+            d0 = gpu_asin_f32(FastF32 { val: d0 }).val
+        } else if(op == OP_ARCCOS) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a0 = gpu_acos_f32(FastF32 { val: a0 }).val;
+            b0 = gpu_acos_f32(FastF32 { val: b0 }).val;
+            c0 = gpu_acos_f32(FastF32 { val: c0 }).val;
+            d0 = gpu_acos_f32(FastF32 { val: d0 }).val
+        } else if(op == OP_ARCTAN) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a0 = gpu_atan_f32(FastF32 { val: a0 }).val;
+            b0 = gpu_atan_f32(FastF32 { val: b0 }).val;
+            c0 = gpu_atan_f32(FastF32 { val: c0 }).val;
+            d0 = gpu_atan_f32(FastF32 { val: d0 }).val
+        } else if(op == OP_TANH) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a0 = gpu_tanh_f32(FastF32 { val: a0 }).val;
+            b0 = gpu_tanh_f32(FastF32 { val: b0 }).val;
+            c0 = gpu_tanh_f32(FastF32 { val: c0 }).val;
+            d0 = gpu_tanh_f32(FastF32 { val: d0 }).val
+        } else if(op == OP_EXP) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a0 = gpu_exp_f32(FastF32 { val: a0 }).val;
+            b0 = gpu_exp_f32(FastF32 { val: b0 }).val;
+            c0 = gpu_exp_f32(FastF32 { val: c0 }).val;
+            d0 = gpu_exp_f32(FastF32 { val: d0 }).val
+        } else if(op == OP_POW) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a0 = gpu_f32_exp2((FastF32 { val: a0 } * FastF32 { val: gpu_f32_log2(a1) }).val); a1 = a2; a2 = a3; a3 = a4;
+            b0 = gpu_f32_exp2((FastF32 { val: b0 } * FastF32 { val: gpu_f32_log2(b1) }).val); b1 = b2; b2 = b3; b3 = b4;
+            c0 = gpu_f32_exp2((FastF32 { val: c0 } * FastF32 { val: gpu_f32_log2(c1) }).val); c1 = c2; c2 = c3; c3 = c4;
+            d0 = gpu_f32_exp2((FastF32 { val: d0 } * FastF32 { val: gpu_f32_log2(d1) }).val); d1 = d2; d2 = d3; d3 = d4
+        } else if(op == OP_COPY) {
+            let key = int_shr(lo, 8u32) + 1u32;
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            let kbase = SMEM_CLIP_K + int_shl(gpu_warp_id(), 4u32);
+            let k0 = gpu_ld_shared_u32(kbase);
+            let k1 = gpu_ld_shared_u32(kbase + 4u32);
+            let k2 = gpu_ld_shared_u32(kbase + 8u32);
+            let slot = if(k0 == 0u32) { 0u32 } else if(k1 == 0u32) { 1u32 } else if(k2 == 0u32) { 2u32 } else { 3u32 };
+            gpu_syncwarp(4294967295u32);
+            when(gpu_lane_id() == 0u32) { gpu_st_shared_u32(kbase + int_shl(slot, 2u32), key) };
+            gpu_syncwarp(4294967295u32);
+            let cb = SMEM_CLIP + int_shl(slot, 11u32) + int_shl(tid, 2u32);
+            gpu_st_shared_f32(cb, a0);
+            gpu_st_shared_f32(cb + 512u32, b0);
+            gpu_st_shared_f32(cb + 1024u32, c0);
+            gpu_st_shared_f32(cb + 1536u32, d0)
+        } else when(op == OP_PASTE) {
+            let key = int_shr(lo, 8u32) + 1u32;
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            let kbase = SMEM_CLIP_K + int_shl(gpu_warp_id(), 4u32);
+            let k0 = gpu_ld_shared_u32(kbase);
+            let k1 = gpu_ld_shared_u32(kbase + 4u32);
+            let k2 = gpu_ld_shared_u32(kbase + 8u32);
+            let k3 = gpu_ld_shared_u32(kbase + 12u32);
+            let slot = if(k0 == key) { 0u32 } else if(k1 == key) { 1u32 } else if(k2 == key) { 2u32 } else if(k3 == key) { 3u32 } else { 4u32 };
+            let mut va = gpu_f32_from_bits(2143289344u32);
+            let (mut vb, mut vc, mut vd) = (va, va, va);
+            when(slot < 4u32) {
+                gpu_syncwarp(4294967295u32);
+                when(gpu_lane_id() == 0u32) { gpu_st_shared_u32(kbase + int_shl(slot, 2u32), 0u32) };
+                gpu_syncwarp(4294967295u32);
+                let cb = SMEM_CLIP + int_shl(slot, 11u32) + int_shl(tid, 2u32);
+                va = gpu_ld_shared_f32(cb);
+                vb = gpu_ld_shared_f32(cb + 512u32);
+                vc = gpu_ld_shared_f32(cb + 1024u32);
+                vd = gpu_ld_shared_f32(cb + 1536u32)
+            };
+            a4 = a3; a3 = a2; a2 = a1; a1 = a0; a0 = va;
+            b4 = b3; b3 = b2; b2 = b1; b1 = b0; b0 = vb;
+            c4 = c3; c3 = c2; c2 = c1; c1 = c0; c0 = vc;
+            d4 = d3; d3 = d2; d2 = d1; d1 = d0; d0 = vd
+        }
+    };
+    (a0, b0, c0, d0)
+}
+
+// 4x-ILP zero-`.local`, ZERO-call 8-deep TOS + bank-conflict-free SMEM 4-slot clip VM (`tier == 2`)!
+// Keeping clipboards in SMEM frees 16 float registers -> <=64 regs/thread (`8 blks/SM = 66.7%` occ, `0B` local)!
+#[inline(always)]
+#[fast_math]
+unsafe fn gpu_eval_smem_vm4_mid(inputs_ptr: u64, tid: u32) -> (f32, f32, f32, f32) {
+    let in_ptr_t = inputs_ptr + ((tid as u64) * 4u64);
     let (mut a0, mut a1, mut a2, mut a3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
     let (mut a4, mut a5, mut a6, mut a7) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
     let (mut b0, mut b1, mut b2, mut b3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
@@ -1629,22 +1742,18 @@ fn gpu_eval_smem_vm4(
     let (mut d0, mut d1, mut d2, mut d3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
     let (mut d4, mut d5, mut d6, mut d7) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
     let (mut c0_k, mut c1_k, mut c2_k, mut c3_k) = (0u32, 0u32, 0u32, 0u32);
-    let (mut c0_a, mut c1_a, mut c2_a, mut c3_a) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-    let (mut c0_b, mut c1_b, mut c2_b, mut c3_b) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-    let (mut c0_c, mut c1_c, mut c2_c, mut c3_c) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-    let (mut c0_d, mut c1_d, mut c2_d, mut c3_d) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
 
     let mut off = 0u32;
     let mut lo = gpu_ld_shared_u32(0u32);
     while({ int_and(lo, 31u32) != OP_END }) {
         let op = int_and(lo, 31u32);
         if(op == OP_LOAD) {
-            let base = int_shr(lo, 8u32) * n_exps;
+            let p = in_ptr_t + (int_shl(int_shr(lo, 8u32), 11u32) as u64);
             off = off + 8u32; lo = gpu_ld_shared_u32(off);
-            let xa = gpu_ld_global_f32(inputs_ptr, (base + e0) as u64);
-            let xb = gpu_ld_global_f32(inputs_ptr, (base + e1) as u64);
-            let xc = gpu_ld_global_f32(inputs_ptr, (base + e2) as u64);
-            let xd = gpu_ld_global_f32(inputs_ptr, (base + e3) as u64);
+            let xa = gpu_ld_global_f32(p, 0u64);
+            let xb = gpu_ld_global_f32(p, 128u64);
+            let xc = gpu_ld_global_f32(p, 256u64);
+            let xd = gpu_ld_global_f32(p, 384u64);
             a7 = a6; a6 = a5; a5 = a4; a4 = a3; a3 = a2; a2 = a1; a1 = a0; a0 = xa;
             b7 = b6; b6 = b5; b5 = b4; b4 = b3; b3 = b2; b2 = b1; b1 = b0; b0 = xb;
             c7 = c6; c6 = c5; c5 = c4; c4 = c3; c3 = c2; c2 = c1; c1 = c0; c0 = xc;
@@ -1795,19 +1904,32 @@ fn gpu_eval_smem_vm4(
         } else if(op == OP_COPY) {
             let key = int_shr(lo, 8u32) + 1u32;
             off = off + 8u32; lo = gpu_ld_shared_u32(off);
-            if(c0_k == 0u32) { c0_k = key; c0_a = a0; c0_b = b0; c0_c = c0; c0_d = d0 }
-            else if(c1_k == 0u32) { c1_k = key; c1_a = a0; c1_b = b0; c1_c = c0; c1_d = d0 }
-            else if(c2_k == 0u32) { c2_k = key; c2_a = a0; c2_b = b0; c2_c = c0; c2_d = d0 }
-            else { c3_k = key; c3_a = a0; c3_b = b0; c3_c = c0; c3_d = d0 }
+            let slot = if(c0_k == 0u32) { c0_k = key; 0u32 }
+                else if(c1_k == 0u32) { c1_k = key; 1u32 }
+                else if(c2_k == 0u32) { c2_k = key; 2u32 }
+                else { c3_k = key; 3u32 };
+            let cb = SMEM_CLIP + int_shl(slot, 11u32) + int_shl(tid, 2u32);
+            gpu_st_shared_f32(cb, a0);
+            gpu_st_shared_f32(cb + 512u32, b0);
+            gpu_st_shared_f32(cb + 1024u32, c0);
+            gpu_st_shared_f32(cb + 1536u32, d0)
         } else when(op == OP_PASTE) {
             let key = int_shr(lo, 8u32) + 1u32;
             off = off + 8u32; lo = gpu_ld_shared_u32(off);
             let mut va = gpu_f32_from_bits(2143289344u32);
             let (mut vb, mut vc, mut vd) = (va, va, va);
-            if(c0_k == key) { c0_k = 0u32; va = c0_a; vb = c0_b; vc = c0_c; vd = c0_d }
-            else if(c1_k == key) { c1_k = 0u32; va = c1_a; vb = c1_b; vc = c1_c; vd = c1_d }
-            else if(c2_k == key) { c2_k = 0u32; va = c2_a; vb = c2_b; vc = c2_c; vd = c2_d }
-            else if(c3_k == key) { c3_k = 0u32; va = c3_a; vb = c3_b; vc = c3_c; vd = c3_d } else { () };
+            let slot = if(c0_k == key) { c0_k = 0u32; 0u32 }
+                else if(c1_k == key) { c1_k = 0u32; 1u32 }
+                else if(c2_k == key) { c2_k = 0u32; 2u32 }
+                else if(c3_k == key) { c3_k = 0u32; 3u32 }
+                else { 4u32 };
+            when(slot < 4u32) {
+                let cb = SMEM_CLIP + int_shl(slot, 11u32) + int_shl(tid, 2u32);
+                va = gpu_ld_shared_f32(cb);
+                vb = gpu_ld_shared_f32(cb + 512u32);
+                vc = gpu_ld_shared_f32(cb + 1024u32);
+                vd = gpu_ld_shared_f32(cb + 1536u32)
+            };
             a7 = a6; a6 = a5; a5 = a4; a4 = a3; a3 = a2; a2 = a1; a1 = a0; a0 = va;
             b7 = b6; b6 = b5; b5 = b4; b4 = b3; b3 = b2; b2 = b1; b1 = b0; b0 = vb;
             c7 = c6; c6 = c5; c5 = c4; c4 = c3; c3 = c2; c2 = c1; c1 = c0; c0 = vc;
@@ -1815,6 +1937,419 @@ fn gpu_eval_smem_vm4(
         }
     };
     (a0, b0, c0, d0)
+}
+
+// 4x-ILP SMEM-bytecode + 8-slot SMEM-clipboard VM (`tier == 3: max_sp <= 8, 5 <= cp <= 8`)!
+#[inline(always)]
+#[fast_math]
+unsafe fn gpu_eval_smem_vm4_mid8(inputs_ptr: u64, tid: u32) -> (f32, f32, f32, f32) {
+    let in_ptr_t = inputs_ptr + ((tid as u64) * 4u64);
+    let (mut a0, mut a1, mut a2, mut a3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut a4, mut a5, mut a6, mut a7) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut b0, mut b1, mut b2, mut b3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut b4, mut b5, mut b6, mut b7) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut c0, mut c1, mut c2, mut c3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut c4, mut c5, mut c6, mut c7) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut d0, mut d1, mut d2, mut d3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut d4, mut d5, mut d6, mut d7) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut c0_k, mut c1_k, mut c2_k, mut c3_k) = (0u32, 0u32, 0u32, 0u32);
+    let (mut c4_k, mut c5_k, mut c6_k, mut c7_k) = (0u32, 0u32, 0u32, 0u32);
+
+    let mut off = 0u32;
+    let mut lo = gpu_ld_shared_u32(0u32);
+    while({ int_and(lo, 31u32) != OP_END }) {
+        let op = int_and(lo, 31u32);
+        if(op == OP_LOAD) {
+            let p = in_ptr_t + (int_shl(int_shr(lo, 8u32), 11u32) as u64);
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            let xa = gpu_ld_global_f32(p, 0u64);
+            let xb = gpu_ld_global_f32(p, 128u64);
+            let xc = gpu_ld_global_f32(p, 256u64);
+            let xd = gpu_ld_global_f32(p, 384u64);
+            a7 = a6; a6 = a5; a5 = a4; a4 = a3; a3 = a2; a2 = a1; a1 = a0; a0 = xa;
+            b7 = b6; b6 = b5; b5 = b4; b4 = b3; b3 = b2; b2 = b1; b1 = b0; b0 = xb;
+            c7 = c6; c6 = c5; c5 = c4; c4 = c3; c3 = c2; c2 = c1; c1 = c0; c0 = xc;
+            d7 = d6; d6 = d5; d5 = d4; d4 = d3; d3 = d2; d2 = d1; d1 = d0; d0 = xd
+        } else if(op == OP_CONST) {
+            let x = gpu_ld_shared_f32(off + 4u32);
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a7 = a6; a6 = a5; a5 = a4; a4 = a3; a3 = a2; a2 = a1; a1 = a0; a0 = x;
+            b7 = b6; b6 = b5; b5 = b4; b4 = b3; b3 = b2; b2 = b1; b1 = b0; b0 = x;
+            c7 = c6; c6 = c5; c5 = c4; c4 = c3; c3 = c2; c2 = c1; c1 = c0; c0 = x;
+            d7 = d6; d6 = d5; d5 = d4; d4 = d3; d3 = d2; d2 = d1; d1 = d0; d0 = x
+        } else if(op == OP_ADD) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a0 = (FastF32 { val: a1 } + FastF32 { val: a0 }).val; a1 = a2; a2 = a3; a3 = a4; a4 = a5; a5 = a6; a6 = a7;
+            b0 = (FastF32 { val: b1 } + FastF32 { val: b0 }).val; b1 = b2; b2 = b3; b3 = b4; b4 = b5; b5 = b6; b6 = b7;
+            c0 = (FastF32 { val: c1 } + FastF32 { val: c0 }).val; c1 = c2; c2 = c3; c3 = c4; c4 = c5; c5 = c6; c6 = c7;
+            d0 = (FastF32 { val: d1 } + FastF32 { val: d0 }).val; d1 = d2; d2 = d3; d3 = d4; d4 = d5; d5 = d6; d6 = d7
+        } else if(op == OP_SUB) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a0 = (FastF32 { val: a1 } - FastF32 { val: a0 }).val; a1 = a2; a2 = a3; a3 = a4; a4 = a5; a5 = a6; a6 = a7;
+            b0 = (FastF32 { val: b1 } - FastF32 { val: b0 }).val; b1 = b2; b2 = b3; b3 = b4; b4 = b5; b5 = b6; b6 = b7;
+            c0 = (FastF32 { val: c1 } - FastF32 { val: c0 }).val; c1 = c2; c2 = c3; c3 = c4; c4 = c5; c5 = c6; c6 = c7;
+            d0 = (FastF32 { val: d1 } - FastF32 { val: d0 }).val; d1 = d2; d2 = d3; d3 = d4; d4 = d5; d5 = d6; d6 = d7
+        } else if(op == OP_MUL) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a0 = (FastF32 { val: a1 } * FastF32 { val: a0 }).val; a1 = a2; a2 = a3; a3 = a4; a4 = a5; a5 = a6; a6 = a7;
+            b0 = (FastF32 { val: b1 } * FastF32 { val: b0 }).val; b1 = b2; b2 = b3; b3 = b4; b4 = b5; b5 = b6; b6 = b7;
+            c0 = (FastF32 { val: c1 } * FastF32 { val: c0 }).val; c1 = c2; c2 = c3; c3 = c4; c4 = c5; c5 = c6; c6 = c7;
+            d0 = (FastF32 { val: d1 } * FastF32 { val: d0 }).val; d1 = d2; d2 = d3; d3 = d4; d4 = d5; d5 = d6; d6 = d7
+        } else if(op == OP_DIV) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a0 = (FastF32 { val: a1 } / FastF32 { val: a0 }).val; a1 = a2; a2 = a3; a3 = a4; a4 = a5; a5 = a6; a6 = a7;
+            b0 = (FastF32 { val: b1 } / FastF32 { val: b0 }).val; b1 = b2; b2 = b3; b3 = b4; b4 = b5; b5 = b6; b6 = b7;
+            c0 = (FastF32 { val: c1 } / FastF32 { val: c0 }).val; c1 = c2; c2 = c3; c3 = c4; c4 = c5; c5 = c6; c6 = c7;
+            d0 = (FastF32 { val: d1 } / FastF32 { val: d0 }).val; d1 = d2; d2 = d3; d3 = d4; d4 = d5; d5 = d6; d6 = d7
+        } else if(op == OP_DUP) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a7 = a6; a6 = a5; a5 = a4; a4 = a3; a3 = a2; a2 = a1; a1 = a0;
+            b7 = b6; b6 = b5; b5 = b4; b4 = b3; b3 = b2; b2 = b1; b1 = b0;
+            c7 = c6; c6 = c5; c5 = c4; c4 = c3; c3 = c2; c2 = c1; c1 = c0;
+            d7 = d6; d6 = d5; d5 = d4; d4 = d3; d3 = d2; d2 = d1; d1 = d0
+        } else if(op == OP_DEL) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5; a5 = a6; a6 = a7;
+            b0 = b1; b1 = b2; b2 = b3; b3 = b4; b4 = b5; b5 = b6; b6 = b7;
+            c0 = c1; c1 = c2; c2 = c3; c3 = c4; c4 = c5; c5 = c6; c6 = c7;
+            d0 = d1; d1 = d2; d2 = d3; d3 = d4; d4 = d5; d5 = d6; d6 = d7
+        } else if(op == OP_SWAP) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            let ta = a0; a0 = a1; a1 = ta;
+            let tb = b0; b0 = b1; b1 = tb;
+            let tc = c0; c0 = c1; c1 = tc;
+            let td = d0; d0 = d1; d1 = td
+        } else if(op == OP_SIGN) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a0 = (FastF32 { val: 0.0f32 } - FastF32 { val: a0 }).val;
+            b0 = (FastF32 { val: 0.0f32 } - FastF32 { val: b0 }).val;
+            c0 = (FastF32 { val: 0.0f32 } - FastF32 { val: c0 }).val;
+            d0 = (FastF32 { val: 0.0f32 } - FastF32 { val: d0 }).val
+        } else if(op == OP_SQUARE) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            let fa = FastF32 { val: a0 }; a0 = (fa * fa).val;
+            let fb = FastF32 { val: b0 }; b0 = (fb * fb).val;
+            let fc = FastF32 { val: c0 }; c0 = (fc * fc).val;
+            let fd = FastF32 { val: d0 }; d0 = (fd * fd).val
+        } else if(op == OP_CUBE) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            let fa = FastF32 { val: a0 }; a0 = (fa * fa * fa).val;
+            let fb = FastF32 { val: b0 }; b0 = (fb * fb * fb).val;
+            let fc = FastF32 { val: c0 }; c0 = (fc * fc * fc).val;
+            let fd = FastF32 { val: d0 }; d0 = (fd * fd * fd).val
+        } else if(op == OP_SQRT) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a0 = FastF32 { val: a0 }.sqrt().val;
+            b0 = FastF32 { val: b0 }.sqrt().val;
+            c0 = FastF32 { val: c0 }.sqrt().val;
+            d0 = FastF32 { val: d0 }.sqrt().val
+        } else if(op == OP_CBRT) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a0 = gpu_cbrt_f32(FastF32 { val: a0 }).val;
+            b0 = gpu_cbrt_f32(FastF32 { val: b0 }).val;
+            c0 = gpu_cbrt_f32(FastF32 { val: c0 }).val;
+            d0 = gpu_cbrt_f32(FastF32 { val: d0 }).val
+        } else if(op == OP_LN) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a0 = gpu_ln_f32(FastF32 { val: a0 }).val;
+            b0 = gpu_ln_f32(FastF32 { val: b0 }).val;
+            c0 = gpu_ln_f32(FastF32 { val: c0 }).val;
+            d0 = gpu_ln_f32(FastF32 { val: d0 }).val
+        } else if(op == OP_SIN) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a0 = gpu_f32_sin(a0); b0 = gpu_f32_sin(b0); c0 = gpu_f32_sin(c0); d0 = gpu_f32_sin(d0)
+        } else if(op == OP_COS) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a0 = gpu_f32_cos(a0); b0 = gpu_f32_cos(b0); c0 = gpu_f32_cos(c0); d0 = gpu_f32_cos(d0)
+        } else if(op == OP_TAN) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a0 = (FastF32 { val: gpu_f32_sin(a0) } / FastF32 { val: gpu_f32_cos(a0) }).val;
+            b0 = (FastF32 { val: gpu_f32_sin(b0) } / FastF32 { val: gpu_f32_cos(b0) }).val;
+            c0 = (FastF32 { val: gpu_f32_sin(c0) } / FastF32 { val: gpu_f32_cos(c0) }).val;
+            d0 = (FastF32 { val: gpu_f32_sin(d0) } / FastF32 { val: gpu_f32_cos(d0) }).val
+        } else if(op == OP_ARCSIN) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a0 = gpu_asin_f32(FastF32 { val: a0 }).val; b0 = gpu_asin_f32(FastF32 { val: b0 }).val;
+            c0 = gpu_asin_f32(FastF32 { val: c0 }).val; d0 = gpu_asin_f32(FastF32 { val: d0 }).val
+        } else if(op == OP_ARCCOS) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a0 = gpu_acos_f32(FastF32 { val: a0 }).val; b0 = gpu_acos_f32(FastF32 { val: b0 }).val;
+            c0 = gpu_acos_f32(FastF32 { val: c0 }).val; d0 = gpu_acos_f32(FastF32 { val: d0 }).val
+        } else if(op == OP_ARCTAN) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a0 = gpu_atan_f32(FastF32 { val: a0 }).val; b0 = gpu_atan_f32(FastF32 { val: b0 }).val;
+            c0 = gpu_atan_f32(FastF32 { val: c0 }).val; d0 = gpu_atan_f32(FastF32 { val: d0 }).val
+        } else if(op == OP_TANH) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a0 = gpu_tanh_f32(FastF32 { val: a0 }).val; b0 = gpu_tanh_f32(FastF32 { val: b0 }).val;
+            c0 = gpu_tanh_f32(FastF32 { val: c0 }).val; d0 = gpu_tanh_f32(FastF32 { val: d0 }).val
+        } else if(op == OP_EXP) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a0 = gpu_exp_f32(FastF32 { val: a0 }).val; b0 = gpu_exp_f32(FastF32 { val: b0 }).val;
+            c0 = gpu_exp_f32(FastF32 { val: c0 }).val; d0 = gpu_exp_f32(FastF32 { val: d0 }).val
+        } else if(op == OP_POW) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a0 = gpu_f32_exp2((FastF32 { val: a0 } * FastF32 { val: gpu_f32_log2(a1) }).val); a1 = a2; a2 = a3; a3 = a4; a4 = a5; a5 = a6; a6 = a7;
+            b0 = gpu_f32_exp2((FastF32 { val: b0 } * FastF32 { val: gpu_f32_log2(b1) }).val); b1 = b2; b2 = b3; b3 = b4; b4 = b5; b5 = b6; b6 = b7;
+            c0 = gpu_f32_exp2((FastF32 { val: c0 } * FastF32 { val: gpu_f32_log2(c1) }).val); c1 = c2; c2 = c3; c3 = c4; c4 = c5; c5 = c6; c6 = c7;
+            d0 = gpu_f32_exp2((FastF32 { val: d0 } * FastF32 { val: gpu_f32_log2(d1) }).val); d1 = d2; d2 = d3; d3 = d4; d4 = d5; d5 = d6; d6 = d7
+        } else if(op == OP_COPY) {
+            let key = int_shr(lo, 8u32) + 1u32;
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            let slot = if(c0_k == 0u32) { c0_k = key; 0u32 }
+                else if(c1_k == 0u32) { c1_k = key; 1u32 }
+                else if(c2_k == 0u32) { c2_k = key; 2u32 }
+                else if(c3_k == 0u32) { c3_k = key; 3u32 }
+                else if(c4_k == 0u32) { c4_k = key; 4u32 }
+                else if(c5_k == 0u32) { c5_k = key; 5u32 }
+                else if(c6_k == 0u32) { c6_k = key; 6u32 }
+                else { c7_k = key; 7u32 };
+            let cb = SMEM_CLIP + int_shl(slot, 11u32) + int_shl(tid, 2u32);
+            gpu_st_shared_f32(cb, a0);
+            gpu_st_shared_f32(cb + 512u32, b0);
+            gpu_st_shared_f32(cb + 1024u32, c0);
+            gpu_st_shared_f32(cb + 1536u32, d0)
+        } else when(op == OP_PASTE) {
+            let key = int_shr(lo, 8u32) + 1u32;
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            let mut va = gpu_f32_from_bits(2143289344u32);
+            let (mut vb, mut vc, mut vd) = (va, va, va);
+            let slot = if(c0_k == key) { c0_k = 0u32; 0u32 }
+                else if(c1_k == key) { c1_k = 0u32; 1u32 }
+                else if(c2_k == key) { c2_k = 0u32; 2u32 }
+                else if(c3_k == key) { c3_k = 0u32; 3u32 }
+                else if(c4_k == key) { c4_k = 0u32; 4u32 }
+                else if(c5_k == key) { c5_k = 0u32; 5u32 }
+                else if(c6_k == key) { c6_k = 0u32; 6u32 }
+                else if(c7_k == key) { c7_k = 0u32; 7u32 }
+                else { 8u32 };
+            when(slot < 8u32) {
+                let cb = SMEM_CLIP + int_shl(slot, 11u32) + int_shl(tid, 2u32);
+                va = gpu_ld_shared_f32(cb);
+                vb = gpu_ld_shared_f32(cb + 512u32);
+                vc = gpu_ld_shared_f32(cb + 1024u32);
+                vd = gpu_ld_shared_f32(cb + 1536u32)
+            };
+            a7 = a6; a6 = a5; a5 = a4; a4 = a3; a3 = a2; a2 = a1; a1 = a0; a0 = va;
+            b7 = b6; b6 = b5; b5 = b4; b4 = b3; b3 = b2; b2 = b1; b1 = b0; b0 = vb;
+            c7 = c6; c6 = c5; c5 = c4; c4 = c3; c3 = c2; c2 = c1; c1 = c0; c0 = vc;
+            d7 = d6; d6 = d5; d5 = d4; d4 = d3; d3 = d2; d2 = d1; d1 = d0; d0 = vd
+        }
+    };
+    (a0, b0, c0, d0)
+}
+
+// Zero-`.local` 2x-ILP 16-deep SMEM-stack + 8-slot SMEM-clip VM (`tier == 4: max_sp <= 16, cp <= 8`):
+//   - Cuts bytecode fetches & `brx.idx.uni` dispatches in HALF (2 passes instead of 4!) with 2x SFU/FPU ILP!
+//   - Specialized for `n_exps == 512` (`e0 = tid` / `tid+256`, `e1 = e0+128` -> constant-offset `+512B` loads!)
+//   - Layout inside `#[smem(24576)]`: `1024..16383` = 15 x 1024B stack, `16384..24575` = 8 x 1024B clipboards!
+#[inline(always)]
+#[fast_math]
+unsafe fn gpu_eval_smem_vm2_deep(inputs_ptr: u64, e0: u32, tid: u32) -> (f32, f32) {
+    let tid4 = int_shl(tid, 2u32);
+    let stk_base = SMEM_CLIP + tid4;
+    let clp_base = SMEM_CLIP + 15360u32 + tid4;
+    let in_base = inputs_ptr + ((e0 as u64) * 4u64);
+    let mut sp = 0u32;
+    let (mut a0, mut b0) = (0.0f32, 0.0f32);
+    let (mut c0_k, mut c1_k, mut c2_k, mut c3_k) = (0u32, 0u32, 0u32, 0u32);
+    let (mut c4_k, mut c5_k, mut c6_k, mut c7_k) = (0u32, 0u32, 0u32, 0u32);
+
+    let mut off = 0u32;
+    let mut lo = gpu_ld_shared_u32(0u32);
+    while({ int_and(lo, 31u32) != OP_END }) {
+        let op = int_and(lo, 31u32);
+        if(op == OP_LOAD) {
+            let p = in_base + int_shl(int_shr(lo, 8u32) as u64, 11u64);
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            when(sp > 0u32) {
+                let s = stk_base + int_shl(sp - 1u32, 10u32);
+                gpu_st_shared_f32(s, a0);
+                gpu_st_shared_f32(s + 512u32, b0)
+            };
+            a0 = gpu_ld_global_f32(p, 0u64);
+            b0 = gpu_ld_global_f32(p, 128u64);
+            sp = sp + 1u32
+        } else if(op == OP_CONST) {
+            let x = gpu_ld_shared_f32(off + 4u32);
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            when(sp > 0u32) {
+                let s = stk_base + int_shl(sp - 1u32, 10u32);
+                gpu_st_shared_f32(s, a0);
+                gpu_st_shared_f32(s + 512u32, b0)
+            };
+            a0 = x; b0 = x;
+            sp = sp + 1u32
+        } else if(op == OP_ADD) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            sp = sp - 1u32;
+            let s = stk_base + int_shl(sp - 1u32, 10u32);
+            a0 = (FastF32 { val: gpu_ld_shared_f32(s) } + FastF32 { val: a0 }).val;
+            b0 = (FastF32 { val: gpu_ld_shared_f32(s + 512u32) } + FastF32 { val: b0 }).val
+        } else if(op == OP_SUB) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            sp = sp - 1u32;
+            let s = stk_base + int_shl(sp - 1u32, 10u32);
+            a0 = (FastF32 { val: gpu_ld_shared_f32(s) } - FastF32 { val: a0 }).val;
+            b0 = (FastF32 { val: gpu_ld_shared_f32(s + 512u32) } - FastF32 { val: b0 }).val
+        } else if(op == OP_MUL) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            sp = sp - 1u32;
+            let s = stk_base + int_shl(sp - 1u32, 10u32);
+            a0 = (FastF32 { val: gpu_ld_shared_f32(s) } * FastF32 { val: a0 }).val;
+            b0 = (FastF32 { val: gpu_ld_shared_f32(s + 512u32) } * FastF32 { val: b0 }).val
+        } else if(op == OP_DIV) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            sp = sp - 1u32;
+            let s = stk_base + int_shl(sp - 1u32, 10u32);
+            a0 = (FastF32 { val: gpu_ld_shared_f32(s) } / FastF32 { val: a0 }).val;
+            b0 = (FastF32 { val: gpu_ld_shared_f32(s + 512u32) } / FastF32 { val: b0 }).val
+        } else if(op == OP_DUP) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            let s = stk_base + int_shl(sp - 1u32, 10u32);
+            gpu_st_shared_f32(s, a0);
+            gpu_st_shared_f32(s + 512u32, b0);
+            sp = sp + 1u32
+        } else if(op == OP_DEL) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            sp = sp - 1u32;
+            when(sp > 0u32) {
+                let s = stk_base + int_shl(sp - 1u32, 10u32);
+                a0 = gpu_ld_shared_f32(s);
+                b0 = gpu_ld_shared_f32(s + 512u32)
+            }
+        } else if(op == OP_SWAP) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            let s = stk_base + int_shl(sp - 2u32, 10u32);
+            let a1 = gpu_ld_shared_f32(s);
+            let b1 = gpu_ld_shared_f32(s + 512u32);
+            gpu_st_shared_f32(s, a0);
+            gpu_st_shared_f32(s + 512u32, b0);
+            a0 = a1; b0 = b1
+        } else if(op == OP_SIGN) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a0 = (FastF32 { val: 0.0f32 } - FastF32 { val: a0 }).val;
+            b0 = (FastF32 { val: 0.0f32 } - FastF32 { val: b0 }).val
+        } else if(op == OP_SQUARE) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            let fa = FastF32 { val: a0 }; a0 = (fa * fa).val;
+            let fb = FastF32 { val: b0 }; b0 = (fb * fb).val
+        } else if(op == OP_CUBE) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            let fa = FastF32 { val: a0 }; a0 = (fa * fa * fa).val;
+            let fb = FastF32 { val: b0 }; b0 = (fb * fb * fb).val
+        } else if(op == OP_SQRT) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a0 = FastF32 { val: a0 }.sqrt().val;
+            b0 = FastF32 { val: b0 }.sqrt().val
+        } else if(op == OP_CBRT) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a0 = gpu_cbrt_f32(FastF32 { val: a0 }).val;
+            b0 = gpu_cbrt_f32(FastF32 { val: b0 }).val
+        } else if(op == OP_LN) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a0 = gpu_ln_f32(FastF32 { val: a0 }).val;
+            b0 = gpu_ln_f32(FastF32 { val: b0 }).val
+        } else if(op == OP_SIN) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a0 = gpu_f32_sin(a0); b0 = gpu_f32_sin(b0)
+        } else if(op == OP_COS) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a0 = gpu_f32_cos(a0); b0 = gpu_f32_cos(b0)
+        } else if(op == OP_TAN) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a0 = (FastF32 { val: gpu_f32_sin(a0) } / FastF32 { val: gpu_f32_cos(a0) }).val;
+            b0 = (FastF32 { val: gpu_f32_sin(b0) } / FastF32 { val: gpu_f32_cos(b0) }).val
+        } else if(op == OP_ARCSIN) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a0 = gpu_asin_f32(FastF32 { val: a0 }).val; b0 = gpu_asin_f32(FastF32 { val: b0 }).val
+        } else if(op == OP_ARCCOS) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a0 = gpu_acos_f32(FastF32 { val: a0 }).val; b0 = gpu_acos_f32(FastF32 { val: b0 }).val
+        } else if(op == OP_ARCTAN) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a0 = gpu_atan_f32(FastF32 { val: a0 }).val; b0 = gpu_atan_f32(FastF32 { val: b0 }).val
+        } else if(op == OP_TANH) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a0 = gpu_tanh_f32(FastF32 { val: a0 }).val; b0 = gpu_tanh_f32(FastF32 { val: b0 }).val
+        } else if(op == OP_EXP) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            a0 = gpu_exp_f32(FastF32 { val: a0 }).val; b0 = gpu_exp_f32(FastF32 { val: b0 }).val
+        } else if(op == OP_POW) {
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            sp = sp - 1u32;
+            let s = stk_base + int_shl(sp - 1u32, 10u32);
+            a0 = gpu_f32_exp2((FastF32 { val: a0 } * FastF32 { val: gpu_f32_log2(gpu_ld_shared_f32(s)) }).val);
+            b0 = gpu_f32_exp2((FastF32 { val: b0 } * FastF32 { val: gpu_f32_log2(gpu_ld_shared_f32(s + 512u32)) }).val)
+        } else if(op == OP_COPY) {
+            let key = int_shr(lo, 8u32) + 1u32;
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            let slot = if(c0_k == 0u32) { c0_k = key; 0u32 }
+                else if(c1_k == 0u32) { c1_k = key; 1u32 }
+                else if(c2_k == 0u32) { c2_k = key; 2u32 }
+                else if(c3_k == 0u32) { c3_k = key; 3u32 }
+                else if(c4_k == 0u32) { c4_k = key; 4u32 }
+                else if(c5_k == 0u32) { c5_k = key; 5u32 }
+                else if(c6_k == 0u32) { c6_k = key; 6u32 }
+                else { c7_k = key; 7u32 };
+            let c = clp_base + int_shl(slot, 10u32);
+            gpu_st_shared_f32(c, a0);
+            gpu_st_shared_f32(c + 512u32, b0)
+        } else when(op == OP_PASTE) {
+            let key = int_shr(lo, 8u32) + 1u32;
+            off = off + 8u32; lo = gpu_ld_shared_u32(off);
+            let mut va = gpu_f32_from_bits(2143289344u32);
+            let mut vb = va;
+            let slot = if(c0_k == key) { c0_k = 0u32; 0u32 }
+                else if(c1_k == key) { c1_k = 0u32; 1u32 }
+                else if(c2_k == key) { c2_k = 0u32; 2u32 }
+                else if(c3_k == key) { c3_k = 0u32; 3u32 }
+                else if(c4_k == key) { c4_k = 0u32; 4u32 }
+                else if(c5_k == key) { c5_k = 0u32; 5u32 }
+                else if(c6_k == key) { c6_k = 0u32; 6u32 }
+                else if(c7_k == key) { c7_k = 0u32; 7u32 }
+                else { 8u32 };
+            when(slot < 8u32) {
+                let c = clp_base + int_shl(slot, 10u32);
+                va = gpu_ld_shared_f32(c);
+                vb = gpu_ld_shared_f32(c + 512u32)
+            };
+            when(sp > 0u32) {
+                let s = stk_base + int_shl(sp - 1u32, 10u32);
+                gpu_st_shared_f32(s, a0);
+                gpu_st_shared_f32(s + 512u32, b0)
+            };
+            a0 = va; b0 = vb;
+            sp = sp + 1u32
+        }
+    };
+    (a0, b0)
+}
+
+#[inline(always)]
+#[fast_math]
+unsafe fn gpu_eval_vm4_deep(
+    tier: u32, cmds_ptr: u64, s0_off: u32, n_cmds: u32, inputs_ptr: u64,
+    tid: u32, e0: u32, e1: u32, e2: u32, e3: u32, n_exps: u32
+) -> (f32, f32, f32, f32) {
+    if(tier == 0u32) {
+        let nan = gpu_f32_from_bits(2143289344u32);
+        (nan, nan, nan, nan)
+    } else if(tier == 4u32) {
+        let (mut r0, mut r1, mut r2, mut r3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        let mut pi = 0u32;
+        while({ pi < 2u32 }) {
+            let eb = if(pi == 0u32) { e0 } else { e2 };
+            let (va, vb) = gpu_eval_smem_vm2_deep(inputs_ptr, eb, tid);
+            if(pi == 0u32) { r0 = va; r1 = vb } else { r2 = va; r3 = vb };
+            pi = pi + 1u32
+        };
+        (r0, r1, r2, r3)
+    } else {
+        (gpu_eval_vm_slow(cmds_ptr, s0_off, n_cmds, inputs_ptr, e0, n_exps),
+         gpu_eval_vm_slow(cmds_ptr, s0_off, n_cmds, inputs_ptr, e1, n_exps),
+         gpu_eval_vm_slow(cmds_ptr, s0_off, n_cmds, inputs_ptr, e2, n_exps),
+         gpu_eval_vm_slow(cmds_ptr, s0_off, n_cmds, inputs_ptr, e3, n_exps))
     }
 }
 
@@ -1856,7 +2391,7 @@ fn gpu_std_point_score(output: f32, target: f32) -> i32 {
 }
 
 #[inline(always)]
-fn block_reduce_sum_u32(v: u32, lane: u32, wid: u32, nwarps: u32, smem_off: u32) -> u32 {
+unsafe fn block_reduce_sum_u32(v: u32, lane: u32, wid: u32, nwarps: u32, smem_off: u32) -> u32 {
     let wv = warp_reduce_sum_u32(v);
     when(lane == 0u32) { gpu_st_shared_u32(smem_off + int_shl(wid, 2u32), wv) };
     gpu_syncthreads();
@@ -1868,11 +2403,15 @@ fn block_reduce_sum_u32(v: u32, lane: u32, wid: u32, nwarps: u32, smem_off: u32)
 
 #[inline(always)]
 #[fast_math]
-fn gpu_corr_pass1(
+unsafe fn gpu_corr_pass1_at(
     vc_pk: u32, so: f32, soo: f32, sot: f32,
     lane: u32, wid: u32, nwarps: u32, n_exps: u32, t_ss_bits: u32,
-    rewards_ptr: u64, org: u32
+    rewards_ptr: u64, org: u32,
+    s_wa: u32, s_step: u32, s_means: u32
 ) -> (u32, u32, u32) {
+    let s_wb = s_wa + s_step;
+    let s_wc = s_wb + s_step;
+    let s_wd = s_wc + s_step;
     // Pre-centered targets fast path: only 4 warp reductions (skip `sum_t` & `sum_tt` on all-valid organisms!)
     let w_vc  = warp_reduce_sum_u32(vc_pk);
     let w_so  = warp_reduce_sum_f32(so);
@@ -1880,10 +2419,10 @@ fn gpu_corr_pass1(
     let w_sot = warp_reduce_sum_f32(sot);
     when(lane == 0u32) {
         let woff = int_shl(wid, 2u32);
-        gpu_st_shared_u32(SMEM_WA + woff, w_vc);
-        gpu_st_shared_f32(SMEM_WB + woff, w_so);
-        gpu_st_shared_f32(SMEM_WC + woff, w_soo);
-        gpu_st_shared_f32(SMEM_WD + woff, w_sot)
+        gpu_st_shared_u32(s_wa + woff, w_vc);
+        gpu_st_shared_f32(s_wb + woff, w_so);
+        gpu_st_shared_f32(s_wc + woff, w_soo);
+        gpu_st_shared_f32(s_wd + woff, w_sot)
     };
     gpu_syncthreads();
 
@@ -1891,10 +2430,10 @@ fn gpu_corr_pass1(
     let mut inv_match = 0u32;
     when(wid == 0u32) {
         let loff = int_shl(lane, 2u32);
-        let l_vc  = if(lane < nwarps) { gpu_ld_shared_u32(SMEM_WA + loff) } else { 0u32 };
-        let l_so  = if(lane < nwarps) { gpu_ld_shared_f32(SMEM_WB + loff) } else { 0.0f32 };
-        let l_soo = if(lane < nwarps) { gpu_ld_shared_f32(SMEM_WC + loff) } else { 0.0f32 };
-        let l_sot = if(lane < nwarps) { gpu_ld_shared_f32(SMEM_WD + loff) } else { 0.0f32 };
+        let l_vc  = if(lane < nwarps) { gpu_ld_shared_u32(s_wa + loff) } else { 0u32 };
+        let l_so  = if(lane < nwarps) { gpu_ld_shared_f32(s_wb + loff) } else { 0.0f32 };
+        let l_soo = if(lane < nwarps) { gpu_ld_shared_f32(s_wc + loff) } else { 0.0f32 };
+        let l_sot = if(lane < nwarps) { gpu_ld_shared_f32(s_wd + loff) } else { 0.0f32 };
         let r_pk  = warp_reduce_sum_u32(l_vc);
         let r_so  = FastF32 { val: warp_reduce_sum_f32(l_so) };
         let r_soo = FastF32 { val: warp_reduce_sum_f32(l_soo) };
@@ -1911,36 +2450,51 @@ fn gpu_corr_pass1(
             let ok1 = all_pre and { vc_total > 1u32 } and { gpu_is_valid_f32(vo) != 0u32 }
                 and { gpu_is_valid_f32(cov) != 0u32 } and { gpu_is_valid_f32(r_soo.val) != 0u32 };
             let well = ok1 and { vo > (FastF32 { val: 1.0e-3f32 } * r_soo).val } and { vo > 1.0e-36f32 };
-            let r2_1p = if(well) { ((FastF32 { val: cov } / FastF32 { val: vo }) * (FastF32 { val: cov } / FastF32 { val: vt })).val } else { 2.0f32 };
+            let sl_1p = if(well) { (FastF32 { val: cov } / FastF32 { val: vo }).val } else { 0.0f32 };
+            let r2_1p = if(well) { (FastF32 { val: sl_1p } * (FastF32 { val: cov } / FastF32 { val: vt })).val } else { 2.0f32 };
             let fast_done = (vc_total <= 1u32) or { well and { gpu_is_valid_f32(r2_1p) != 0u32 } and { r2_1p < 0.98f32 } };
             if(fast_done) {
                 let u_raw = if(vc_total <= 1u32) { 1.0f32 } else { (FastF32 { val: 1.0f32 } - FastF32 { val: r2_1p }).val };
                 let sc = gpu_corr_score_from_u(u_raw, vc_total, inv_match, n_exps);
                 gpu_st_global_u32(rewards_ptr, org as u64, sc as u32);
-                gpu_st_shared_u32(SMEM_MEANS + 20u32, 0u32)
+                gpu_st_shared_u32(s_means + 20u32, 0u32)
+            } else if(well and { gpu_is_valid_f32(sl_1p) != 0u32 }) {
+                gpu_st_shared_f32(s_means, mo.val);
+                gpu_st_shared_f32(s_means + 8u32, sl_1p);
+                gpu_st_shared_u32(s_means + 20u32, 3u32)
             } else {
-                gpu_st_shared_f32(SMEM_MEANS, mo.val);
-                gpu_st_shared_f32(SMEM_MEANS + 4u32, 0.0f32);
-                gpu_st_shared_u32(SMEM_MEANS + 20u32, if(all_pre) { 1u32 } else { 2u32 })
+                gpu_st_shared_f32(s_means, mo.val);
+                gpu_st_shared_f32(s_means + 4u32, 0.0f32);
+                gpu_st_shared_u32(s_means + 20u32, if(all_pre) { 1u32 } else { 2u32 })
             }
         }
     };
     gpu_syncthreads();
-    (gpu_ld_shared_u32(SMEM_MEANS + 20u32), vc_total, inv_match)
+    (gpu_ld_shared_u32(s_means + 20u32), vc_total, inv_match)
 }
 
 #[inline(always)]
 #[fast_math]
-fn gpu_corr_fill_mean_t(t_sum: f32, lane: u32, wid: u32, nwarps: u32, vc_total: u32) {
+unsafe fn gpu_corr_pass1(
+    vc_pk: u32, so: f32, soo: f32, sot: f32,
+    lane: u32, wid: u32, nwarps: u32, n_exps: u32, t_ss_bits: u32,
+    rewards_ptr: u64, org: u32
+) -> (u32, u32, u32) {
+    gpu_corr_pass1_at(vc_pk, so, soo, sot, lane, wid, nwarps, n_exps, t_ss_bits, rewards_ptr, org, SMEM_WA, 64u32, SMEM_MEANS)
+}
+
+#[inline(always)]
+#[fast_math]
+unsafe fn gpu_corr_fill_mean_t_at(t_sum: f32, lane: u32, wid: u32, nwarps: u32, vc_total: u32, s_wa: u32, s_means: u32) {
     let w_st = warp_reduce_sum_f32(t_sum);
-    when(lane == 0u32) { gpu_st_shared_f32(SMEM_WA + int_shl(wid, 2u32), w_st) };
+    when(lane == 0u32) { gpu_st_shared_f32(s_wa + int_shl(wid, 2u32), w_st) };
     gpu_syncthreads();
     when(wid == 0u32) {
-        let l_st = if(lane < nwarps) { gpu_ld_shared_f32(SMEM_WA + int_shl(lane, 2u32)) } else { 0.0f32 };
+        let l_st = if(lane < nwarps) { gpu_ld_shared_f32(s_wa + int_shl(lane, 2u32)) } else { 0.0f32 };
         let r_st = FastF32 { val: warp_reduce_sum_f32(l_st) };
         when(lane == 0u32) {
             let inv = if(vc_total > 0u32) { FastF32 { val: 1.0f32 } / FastF32 { val: gpu_f32_from_u32(vc_total) } } else { FastF32 { val: 0.0f32 } };
-            gpu_st_shared_f32(SMEM_MEANS + 4u32, (r_st * inv).val)
+            gpu_st_shared_f32(s_means + 4u32, (r_st * inv).val)
         }
     };
     gpu_syncthreads()
@@ -1948,24 +2502,32 @@ fn gpu_corr_fill_mean_t(t_sum: f32, lane: u32, wid: u32, nwarps: u32, vc_total: 
 
 #[inline(always)]
 #[fast_math]
-fn gpu_corr_pass2_reduce(xy: f32, xx: f32, yy: f32, lane: u32, wid: u32, nwarps: u32) -> (f32, f32, f32) {
+unsafe fn gpu_corr_fill_mean_t(t_sum: f32, lane: u32, wid: u32, nwarps: u32, vc_total: u32) {
+    gpu_corr_fill_mean_t_at(t_sum, lane, wid, nwarps, vc_total, SMEM_WA, SMEM_MEANS)
+}
+
+#[inline(always)]
+#[fast_math]
+unsafe fn gpu_corr_pass2_reduce_at(xy: f32, xx: f32, yy: f32, lane: u32, wid: u32, nwarps: u32, s_wa: u32, s_step: u32, s_means: u32) -> (f32, f32, f32) {
+    let s_wb = s_wa + s_step;
+    let s_wc = s_wb + s_step;
     let w_xy = warp_reduce_sum_f32(xy);
     let w_xx = warp_reduce_sum_f32(xx);
     let w_yy = warp_reduce_sum_f32(yy);
     when(lane == 0u32) {
         let woff = int_shl(wid, 2u32);
-        gpu_st_shared_f32(SMEM_WA + woff, w_xy);
-        gpu_st_shared_f32(SMEM_WB + woff, w_xx);
-        gpu_st_shared_f32(SMEM_WC + woff, w_yy)
+        gpu_st_shared_f32(s_wa + woff, w_xy);
+        gpu_st_shared_f32(s_wb + woff, w_xx);
+        gpu_st_shared_f32(s_wc + woff, w_yy)
     };
     gpu_syncthreads();
 
     let (mut sxy, mut sxx, mut syy) = (0.0f32, 0.0f32, 0.0f32);
     when(wid == 0u32) {
         let loff = int_shl(lane, 2u32);
-        let l_xy = if(lane < nwarps) { gpu_ld_shared_f32(SMEM_WA + loff) } else { 0.0f32 };
-        let l_xx = if(lane < nwarps) { gpu_ld_shared_f32(SMEM_WB + loff) } else { 0.0f32 };
-        let l_yy = if(lane < nwarps) { gpu_ld_shared_f32(SMEM_WC + loff) } else { 0.0f32 };
+        let l_xy = if(lane < nwarps) { gpu_ld_shared_f32(s_wa + loff) } else { 0.0f32 };
+        let l_xx = if(lane < nwarps) { gpu_ld_shared_f32(s_wb + loff) } else { 0.0f32 };
+        let l_yy = if(lane < nwarps) { gpu_ld_shared_f32(s_wc + loff) } else { 0.0f32 };
         sxy = warp_reduce_sum_f32(l_xy);
         sxx = warp_reduce_sum_f32(l_xx);
         syy = warp_reduce_sum_f32(l_yy);
@@ -1976,9 +2538,9 @@ fn gpu_corr_pass2_reduce(xy: f32, xx: f32, yy: f32, lane: u32, wid: u32, nwarps:
             let r2_raw = if(ok2) { (FastF32 { val: sl } * (FastF32 { val: sxy } / FastF32 { val: syy })).val } else { 0.0f32 };
             let r2_ok = gpu_is_valid_f32(r2_raw) != 0u32;
             let need_sse = if(ok2 and { not(r2_ok) or { r2_raw > 0.99f32 } }) { 1u32 } else { 0u32 };
-            gpu_st_shared_f32(SMEM_MEANS + 8u32, sl);
-            gpu_st_shared_u32(SMEM_MEANS + 12u32, need_sse);
-            gpu_st_shared_f32(SMEM_MEANS + 16u32, if(r2_ok) { r2_raw } else { 0.0f32 })
+            gpu_st_shared_f32(s_means + 8u32, sl);
+            gpu_st_shared_u32(s_means + 12u32, need_sse);
+            gpu_st_shared_f32(s_means + 16u32, if(r2_ok) { r2_raw } else { 0.0f32 })
         }
     };
     gpu_syncthreads();
@@ -1987,16 +2549,22 @@ fn gpu_corr_pass2_reduce(xy: f32, xx: f32, yy: f32, lane: u32, wid: u32, nwarps:
 
 #[inline(always)]
 #[fast_math]
-fn gpu_corr_finish(
+unsafe fn gpu_corr_pass2_reduce(xy: f32, xx: f32, yy: f32, lane: u32, wid: u32, nwarps: u32) -> (f32, f32, f32) {
+    gpu_corr_pass2_reduce_at(xy, xx, yy, lane, wid, nwarps, SMEM_WA, 64u32, SMEM_MEANS)
+}
+
+#[inline(always)]
+#[fast_math]
+unsafe fn gpu_corr_finish_at(
     sxy: f32, sxx: f32, syy: f32, sse: f32, need_sse: u32,
-    vc_total: u32, inv_match: u32, n_exps: u32, tid: u32, rewards_ptr: u64, org: u32
+    vc_total: u32, inv_match: u32, n_exps: u32, tid: u32, rewards_ptr: u64, org: u32, s_means: u32
 ) {
     when(tid == 0u32) {
         let ok = gpu_is_valid_f32(sxy) != 0u32 and { gpu_is_valid_f32(sxx) != 0u32 } and { gpu_is_valid_f32(syy) != 0u32 } and { need_sse == 0u32 or { gpu_is_valid_f32(sse) != 0u32 } };
         let score: i32 = if(ok) {
             let u_raw = if(sxx > 1.0e-36f32 and { syy > 1.0e-36f32 }) {
                 if(need_sse != 0u32) { (FastF32 { val: sse } / FastF32 { val: syy }).val }
-                else { (FastF32 { val: 1.0f32 } - FastF32 { val: gpu_ld_shared_f32(SMEM_MEANS + 16u32) }).val }
+                else { (FastF32 { val: 1.0f32 } - FastF32 { val: gpu_ld_shared_f32(s_means + 16u32) }).val }
             } else { 1.0f32 };
             gpu_corr_score_from_u(u_raw, vc_total, inv_match, n_exps)
         } else {
@@ -2004,6 +2572,15 @@ fn gpu_corr_finish(
         };
         gpu_st_global_u32(rewards_ptr, org as u64, score as u32)
     }
+}
+
+#[inline(always)]
+#[fast_math]
+unsafe fn gpu_corr_finish(
+    sxy: f32, sxx: f32, syy: f32, sse: f32, need_sse: u32,
+    vc_total: u32, inv_match: u32, n_exps: u32, tid: u32, rewards_ptr: u64, org: u32
+) {
+    gpu_corr_finish_at(sxy, sxx, syy, sse, need_sse, vc_total, inv_match, n_exps, tid, rewards_ptr, org, SMEM_MEANS)
 }
 
 #[gpu_kernel]
@@ -2025,6 +2602,7 @@ pub fn beagle_eval_corr_res_1x(
     org_base: u32,
     t_ss_bits: u32
 ) {
+    unsafe {
     let org = org_base + gpu_bid_x();
     let tid = gpu_tid_x();
     let bdim = gpu_bdim_x();
@@ -2033,8 +2611,10 @@ pub fn beagle_eval_corr_res_1x(
     let nwarps = int_shr(bdim + 31u32, 5u32);
 
     let s0 = gpu_ld_global_u32(offsets_ptr, org as u64);
-    let n_cmds = gpu_ld_global_u32(lens_ptr, org as u64);
-    let tier = gpu_smem_load_and_tier(cmds_ptr, s0, n_cmds, tid, lane, wid);
+    let raw_len = gpu_ld_global_u32(lens_ptr, org as u64);
+    let n_cmds = int_and(raw_len, 65535u32);
+    let tier = int_shr(raw_len, 16u32);
+    gpu_smem_load_cmds(cmds_ptr, s0, n_cmds, tier >= 1u32 and { tier <= 3u32 }, tid);
 
     let has0 = if(tid < n_exps) { 1u32 } else { 0u32 };
     let e0 = if(has0 != 0u32) { tid } else { 0u32 };
@@ -2050,7 +2630,24 @@ pub fn beagle_eval_corr_res_1x(
         bv0 + int_shl(bi0, 16u32), o0.val, (o0 * o0).val, (o0 * t0).val,
         lane, wid, nwarps, n_exps, t_ss_bits, rewards_ptr, org
     );
-    when(mode != 0u32) {
+    if(mode == 3u32) {
+        let mean_o = FastF32 { val: gpu_ld_shared_f32(SMEM_MEANS) };
+        let neg_sl = FastF32 { val: 0.0f32 } - FastF32 { val: gpu_ld_shared_f32(SMEM_MEANS + 8u32) };
+        let r0 = if(bv0 != 0u32) { neg_sl.fma(FastF32 { val: out0 } - mean_o, FastF32 { val: tgt0 }) } else { FastF32 { val: 0.0f32 } };
+        let w_sse = warp_reduce_sum_f32((r0 * r0).val);
+        when(lane == 0u32) { gpu_st_shared_f32(SMEM_WA + int_shl(wid, 2u32), w_sse) };
+        gpu_syncthreads();
+        when(wid == 0u32) {
+            let l_sse = if(lane < nwarps) { gpu_ld_shared_f32(SMEM_WA + int_shl(lane, 2u32)) } else { 0.0f32 };
+            let sse = warp_reduce_sum_f32(l_sse);
+            when(lane == 0u32) {
+                let score = if(gpu_is_valid_f32(sse) != 0u32) {
+                    gpu_corr_score_from_u((FastF32 { val: sse } / FastF32 { val: gpu_f32_from_bits(t_ss_bits) }).val, vc_total, inv_match, n_exps)
+                } else { (0i32 - MAX_SCORE) * (n_exps as i32) };
+                gpu_st_global_u32(rewards_ptr, org as u64, score as u32)
+            }
+        }
+    } else when(mode != 0u32) {
         when(mode == 2u32) { gpu_corr_fill_mean_t(t0.val, lane, wid, nwarps, vc_total) };
         let mean_o = FastF32 { val: gpu_ld_shared_f32(SMEM_MEANS) };
         let mean_t = FastF32 { val: gpu_ld_shared_f32(SMEM_MEANS + 4u32) };
@@ -2071,6 +2668,7 @@ pub fn beagle_eval_corr_res_1x(
             }
         };
         gpu_corr_finish(sxy, sxx, syy, sse, need_sse, vc_total, inv_match, n_exps, tid, rewards_ptr, org)
+    }
     }
 }
 
@@ -2093,6 +2691,7 @@ pub fn beagle_eval_corr_res_2x(
     org_base: u32,
     t_ss_bits: u32
 ) {
+    unsafe {
     let org = org_base + gpu_bid_x();
     let tid = gpu_tid_x();
     let bdim = gpu_bdim_x();
@@ -2101,8 +2700,10 @@ pub fn beagle_eval_corr_res_2x(
     let nwarps = int_shr(bdim + 31u32, 5u32);
 
     let s0 = gpu_ld_global_u32(offsets_ptr, org as u64);
-    let n_cmds = gpu_ld_global_u32(lens_ptr, org as u64);
-    let tier = gpu_smem_load_and_tier(cmds_ptr, s0, n_cmds, tid, lane, wid);
+    let raw_len = gpu_ld_global_u32(lens_ptr, org as u64);
+    let n_cmds = int_and(raw_len, 65535u32);
+    let tier = int_shr(raw_len, 16u32);
+    gpu_smem_load_cmds(cmds_ptr, s0, n_cmds, tier >= 1u32 and { tier <= 3u32 }, tid);
 
     let e0 = tid;
     let e1_raw = tid + bdim;
@@ -2129,7 +2730,25 @@ pub fn beagle_eval_corr_res_2x(
         (o0 + o1).val, (o0 * o0 + o1 * o1).val, (o0 * t0 + o1 * t1).val,
         lane, wid, nwarps, n_exps, t_ss_bits, rewards_ptr, org
     );
-    when(mode != 0u32) {
+    if(mode == 3u32) {
+        let mean_o = FastF32 { val: gpu_ld_shared_f32(SMEM_MEANS) };
+        let neg_sl = FastF32 { val: 0.0f32 } - FastF32 { val: gpu_ld_shared_f32(SMEM_MEANS + 8u32) };
+        let r0 = if(bv0 != 0u32) { neg_sl.fma(FastF32 { val: out0 } - mean_o, FastF32 { val: tgt0 }) } else { FastF32 { val: 0.0f32 } };
+        let r1 = if(bv1 != 0u32) { neg_sl.fma(FastF32 { val: out1 } - mean_o, FastF32 { val: tgt1 }) } else { FastF32 { val: 0.0f32 } };
+        let w_sse = warp_reduce_sum_f32((r0 * r0 + r1 * r1).val);
+        when(lane == 0u32) { gpu_st_shared_f32(SMEM_WA + int_shl(wid, 2u32), w_sse) };
+        gpu_syncthreads();
+        when(wid == 0u32) {
+            let l_sse = if(lane < nwarps) { gpu_ld_shared_f32(SMEM_WA + int_shl(lane, 2u32)) } else { 0.0f32 };
+            let sse = warp_reduce_sum_f32(l_sse);
+            when(lane == 0u32) {
+                let score = if(gpu_is_valid_f32(sse) != 0u32) {
+                    gpu_corr_score_from_u((FastF32 { val: sse } / FastF32 { val: gpu_f32_from_bits(t_ss_bits) }).val, vc_total, inv_match, n_exps)
+                } else { (0i32 - MAX_SCORE) * (n_exps as i32) };
+                gpu_st_global_u32(rewards_ptr, org as u64, score as u32)
+            }
+        }
+    } else when(mode != 0u32) {
         when(mode == 2u32) { gpu_corr_fill_mean_t((t0 + t1).val, lane, wid, nwarps, vc_total) };
         let mean_o = FastF32 { val: gpu_ld_shared_f32(SMEM_MEANS) };
         let mean_t = FastF32 { val: gpu_ld_shared_f32(SMEM_MEANS + 4u32) };
@@ -2157,11 +2776,121 @@ pub fn beagle_eval_corr_res_2x(
         };
         gpu_corr_finish(sxy, sxx, syy, sse, need_sse, vc_total, inv_match, n_exps, tid, rewards_ptr, org)
     }
+    }
+}
+
+#[inline(always)]
+#[fast_math]
+unsafe fn gpu_corr_score_4x(
+    out0: f32, out1: f32, out2: f32, out3: f32,
+    targets_ptr: u64, rewards_ptr: u64,
+    tid: u32, lane: u32, wid: u32, org: u32, t_ss_bits: u32
+) {
+    let t_ptr = targets_ptr + ((tid as u64) * 4u64);
+    let tgt0 = gpu_ld_global_f32(t_ptr, 0u64);
+    let tgt1 = gpu_ld_global_f32(t_ptr, 128u64);
+    let tgt2 = gpu_ld_global_f32(t_ptr, 256u64);
+    let tgt3 = gpu_ld_global_f32(t_ptr, 384u64);
+    let ov0 = gpu_is_valid_f32(out0); let tv0 = gpu_is_valid_f32(tgt0);
+    let ov1 = gpu_is_valid_f32(out1); let tv1 = gpu_is_valid_f32(tgt1);
+    let ov2 = gpu_is_valid_f32(out2); let tv2 = gpu_is_valid_f32(tgt2);
+    let ov3 = gpu_is_valid_f32(out3); let tv3 = gpu_is_valid_f32(tgt3);
+    let bv0 = if(ov0 != 0u32 and { tv0 != 0u32 }) { 1u32 } else { 0u32 };
+    let bi0 = if(ov0 == 0u32 and { tv0 == 0u32 }) { 1u32 } else { 0u32 };
+    let bv1 = if(ov1 != 0u32 and { tv1 != 0u32 }) { 1u32 } else { 0u32 };
+    let bi1 = if(ov1 == 0u32 and { tv1 == 0u32 }) { 1u32 } else { 0u32 };
+    let bv2 = if(ov2 != 0u32 and { tv2 != 0u32 }) { 1u32 } else { 0u32 };
+    let bi2 = if(ov2 == 0u32 and { tv2 == 0u32 }) { 1u32 } else { 0u32 };
+    let bv3 = if(ov3 != 0u32 and { tv3 != 0u32 }) { 1u32 } else { 0u32 };
+    let bi3 = if(ov3 == 0u32 and { tv3 == 0u32 }) { 1u32 } else { 0u32 };
+    let bvm = int_or(int_or(bv0, int_shl(bv1, 1u32)), int_or(int_shl(bv2, 2u32), int_shl(bv3, 3u32)));
+
+    let o0 = FastF32 { val: if(bv0 != 0u32) { out0 } else { 0.0f32 } };
+    let t0 = FastF32 { val: if(bv0 != 0u32) { tgt0 } else { 0.0f32 } };
+    let o1 = FastF32 { val: if(bv1 != 0u32) { out1 } else { 0.0f32 } };
+    let t1 = FastF32 { val: if(bv1 != 0u32) { tgt1 } else { 0.0f32 } };
+    let o2 = FastF32 { val: if(bv2 != 0u32) { out2 } else { 0.0f32 } };
+    let t2 = FastF32 { val: if(bv2 != 0u32) { tgt2 } else { 0.0f32 } };
+    let o3 = FastF32 { val: if(bv3 != 0u32) { out3 } else { 0.0f32 } };
+    let t3 = FastF32 { val: if(bv3 != 0u32) { tgt3 } else { 0.0f32 } };
+
+    let (mode, vc_total, inv_match) = gpu_corr_pass1_at(
+        (bv0 + bv1 + bv2 + bv3) + int_shl(bi0 + bi1 + bi2 + bi3, 16u32),
+        ((o0 + o1) + (o2 + o3)).val,
+        ((o0 * o0 + o1 * o1) + (o2 * o2 + o3 * o3)).val,
+        ((o0 * t0 + o1 * t1) + (o2 * t2 + o3 * t3)).val,
+        lane, wid, 4u32, 512u32, t_ss_bits, rewards_ptr, org, SMEM4_WA, 16u32, SMEM4_MEANS
+    );
+    if(mode == 3u32) {
+        // Direct Pass 3 SSE fast-path (skips Pass 2 completely on well-conditioned high-r^2 organisms!)
+        let mean_o = FastF32 { val: gpu_ld_shared_f32(SMEM4_MEANS) };
+        let neg_sl = FastF32 { val: 0.0f32 } - FastF32 { val: gpu_ld_shared_f32(SMEM4_MEANS + 8u32) };
+        let r0 = neg_sl.fma(FastF32 { val: out0 } - mean_o, FastF32 { val: tgt0 });
+        let r1 = neg_sl.fma(FastF32 { val: out1 } - mean_o, FastF32 { val: tgt1 });
+        let r2 = neg_sl.fma(FastF32 { val: out2 } - mean_o, FastF32 { val: tgt2 });
+        let r3 = neg_sl.fma(FastF32 { val: out3 } - mean_o, FastF32 { val: tgt3 });
+        let w_sse = warp_reduce_sum_f32(((r0 * r0 + r1 * r1) + (r2 * r2 + r3 * r3)).val);
+        when(lane == 0u32) { gpu_st_shared_f32(SMEM4_WA + int_shl(wid, 2u32), w_sse) };
+        gpu_syncthreads();
+        when(wid == 0u32) {
+            let l_sse = if(lane < 4u32) { gpu_ld_shared_f32(SMEM4_WA + int_shl(lane, 2u32)) } else { 0.0f32 };
+            let sse = warp_reduce_sum_f32(l_sse);
+            when(lane == 0u32) {
+                let score = if(gpu_is_valid_f32(sse) != 0u32) {
+                    gpu_corr_score_from_u((FastF32 { val: sse } / FastF32 { val: gpu_f32_from_bits(t_ss_bits) }).val, vc_total, inv_match, 512u32)
+                } else { (0i32 - MAX_SCORE) * 512i32 };
+                gpu_st_global_u32(rewards_ptr, org as u64, score as u32)
+            }
+        }
+    } else when(mode != 0u32) {
+        when(mode == 2u32) {
+            let tt = (if(int_and(bvm, 1u32) != 0u32) { FastF32 { val: tgt0 } } else { FastF32 { val: 0.0f32 } })
+                + (if(int_and(bvm, 2u32) != 0u32) { FastF32 { val: tgt1 } } else { FastF32 { val: 0.0f32 } })
+                + (if(int_and(bvm, 4u32) != 0u32) { FastF32 { val: tgt2 } } else { FastF32 { val: 0.0f32 } })
+                + (if(int_and(bvm, 8u32) != 0u32) { FastF32 { val: tgt3 } } else { FastF32 { val: 0.0f32 } });
+            gpu_corr_fill_mean_t_at(tt.val, lane, wid, 4u32, vc_total, SMEM4_WA, SMEM4_MEANS)
+        };
+        let mean_o = FastF32 { val: gpu_ld_shared_f32(SMEM4_MEANS) };
+        let mean_t = FastF32 { val: gpu_ld_shared_f32(SMEM4_MEANS + 4u32) };
+        let (sxy, sxx, syy) = {
+            let dx0 = if(int_and(bvm, 1u32) != 0u32) { FastF32 { val: out0 } - mean_o } else { FastF32 { val: 0.0f32 } };
+            let dy0 = if(int_and(bvm, 1u32) != 0u32) { FastF32 { val: tgt0 } - mean_t } else { FastF32 { val: 0.0f32 } };
+            let dx1 = if(int_and(bvm, 2u32) != 0u32) { FastF32 { val: out1 } - mean_o } else { FastF32 { val: 0.0f32 } };
+            let dy1 = if(int_and(bvm, 2u32) != 0u32) { FastF32 { val: tgt1 } - mean_t } else { FastF32 { val: 0.0f32 } };
+            let dx2 = if(int_and(bvm, 4u32) != 0u32) { FastF32 { val: out2 } - mean_o } else { FastF32 { val: 0.0f32 } };
+            let dy2 = if(int_and(bvm, 4u32) != 0u32) { FastF32 { val: tgt2 } - mean_t } else { FastF32 { val: 0.0f32 } };
+            let dx3 = if(int_and(bvm, 8u32) != 0u32) { FastF32 { val: out3 } - mean_o } else { FastF32 { val: 0.0f32 } };
+            let dy3 = if(int_and(bvm, 8u32) != 0u32) { FastF32 { val: tgt3 } - mean_t } else { FastF32 { val: 0.0f32 } };
+            gpu_corr_pass2_reduce_at(
+                ((dx0 * dy0 + dx1 * dy1) + (dx2 * dy2 + dx3 * dy3)).val,
+                ((dx0 * dx0 + dx1 * dx1) + (dx2 * dx2 + dx3 * dx3)).val,
+                ((dy0 * dy0 + dy1 * dy1) + (dy2 * dy2 + dy3 * dy3)).val,
+                lane, wid, 4u32, SMEM4_WA, 16u32, SMEM4_MEANS
+            )
+        };
+        let need_sse = gpu_ld_shared_u32(SMEM4_MEANS + 12u32);
+        let mut sse = 0.0f32;
+        when(need_sse != 0u32) {
+            let neg_sl = FastF32 { val: 0.0f32 } - FastF32 { val: gpu_ld_shared_f32(SMEM4_MEANS + 8u32) };
+            let r0 = if(int_and(bvm, 1u32) != 0u32) { neg_sl.fma(FastF32 { val: out0 } - mean_o, FastF32 { val: tgt0 } - mean_t) } else { FastF32 { val: 0.0f32 } };
+            let r1 = if(int_and(bvm, 2u32) != 0u32) { neg_sl.fma(FastF32 { val: out1 } - mean_o, FastF32 { val: tgt1 } - mean_t) } else { FastF32 { val: 0.0f32 } };
+            let r2 = if(int_and(bvm, 4u32) != 0u32) { neg_sl.fma(FastF32 { val: out2 } - mean_o, FastF32 { val: tgt2 } - mean_t) } else { FastF32 { val: 0.0f32 } };
+            let r3 = if(int_and(bvm, 8u32) != 0u32) { neg_sl.fma(FastF32 { val: out3 } - mean_o, FastF32 { val: tgt3 } - mean_t) } else { FastF32 { val: 0.0f32 } };
+            let w_sse = warp_reduce_sum_f32(((r0 * r0 + r1 * r1) + (r2 * r2 + r3 * r3)).val);
+            when(lane == 0u32) { gpu_st_shared_f32(SMEM4_WA + int_shl(wid, 2u32), w_sse) };
+            gpu_syncthreads();
+            when(wid == 0u32) {
+                let l_sse = if(lane < 4u32) { gpu_ld_shared_f32(SMEM4_WA + int_shl(lane, 2u32)) } else { 0.0f32 };
+                sse = warp_reduce_sum_f32(l_sse)
+            }
+        };
+        gpu_corr_finish_at(sxy, sxx, syy, sse, need_sse, vc_total, inv_match, 512u32, tid, rewards_ptr, org, SMEM4_MEANS)
+    }
 }
 
 #[gpu_kernel]
-#[launch_bounds(128, 4)]
-#[smem(2048)]
+#[launch_bounds(128, 9)]
+#[smem(9216)]
 #[fast_math]
 #[uniform]
 #[threaded]
@@ -2173,104 +2902,178 @@ pub fn beagle_eval_corr_res_4x(
     inputs_ptr: u64,
     targets_ptr: u64,
     rewards_ptr: u64,
-    n_inputs: u32,
+    wl_ptr: u64,
+    wl_cnt_ptr: u64,
     n_exps: u32,
     org_base: u32,
-    t_ss_bits: u32
+    t_ss_bits: u32,
+    cap_orgs: u32
 ) {
+    unsafe {
     let org = org_base + gpu_bid_x();
     let tid = gpu_tid_x();
-    let bdim = gpu_bdim_x();
+    let raw_len = gpu_ld_global_u32(lens_ptr, org as u64);
+    let tier = int_shr(raw_len, 16u32);
+    if(tier == 1u32) {
+        let s0 = gpu_ld_global_u32(offsets_ptr, org as u64);
+        let n_cmds = int_and(raw_len, 65535u32);
+        gpu_smem_load_cmds_clip(cmds_ptr, s0, n_cmds, tid);
+        let (out0, out1, out2, out3) = gpu_eval_smem_vm4_lean5(inputs_ptr, tid);
+        gpu_corr_score_4x(
+            out0, out1, out2, out3, targets_ptr, rewards_ptr,
+            tid, gpu_lane_id(), gpu_warp_id(), org, t_ss_bits
+        )
+    } else when(tid == 0u32) {
+        if(tier == 0u32 and { t_ss_bits != 0u32 }) {
+            gpu_st_global_u32(rewards_ptr, org as u64, ((0i32 - MAX_SCORE) * 512i32) as u32)
+        } else if(tier == 2u32) {
+            let slot = gpu_atomic_add_u32(wl_cnt_ptr, 0u64, 1u32);
+            when(slot < cap_orgs) { gpu_st_global_u32(wl_ptr, slot as u64, org) }
+        } else {
+            let slot = gpu_atomic_add_u32(wl_cnt_ptr, 1u64, 1u32);
+            when(slot < cap_orgs) { gpu_st_global_u32(wl_ptr, (cap_orgs - 1u32 - slot) as u64, org) }
+        }
+    }
+    }
+}
+
+#[gpu_kernel]
+#[launch_bounds(128, 8)]
+#[smem(9216)]
+#[fast_math]
+#[uniform]
+#[threaded]
+#[readonly(0, 1, 2, 3, 4, 6, 7)]
+pub fn beagle_eval_corr_mid_wl(
+    offsets_ptr: u64,
+    lens_ptr: u64,
+    cmds_ptr: u64,
+    inputs_ptr: u64,
+    targets_ptr: u64,
+    rewards_ptr: u64,
+    wl_ptr: u64,
+    wl_cnt_ptr: u64,
+    n_exps: u32,
+    t_ss_bits: u32,
+    cap_orgs: u32
+) {
+    unsafe {
+    let n_mid_raw = gpu_ld_global_u32(wl_cnt_ptr, 0u64);
+    let n_mid = if(n_mid_raw > cap_orgs) { cap_orgs } else { n_mid_raw };
+    let tid = gpu_tid_x();
     let lane = gpu_lane_id();
     let wid = gpu_warp_id();
-    let nwarps = int_shr(bdim + 31u32, 5u32);
-
-    let s0 = gpu_ld_global_u32(offsets_ptr, org as u64);
-    let n_cmds = gpu_ld_global_u32(lens_ptr, org as u64);
-    let tier = gpu_smem_load_and_tier(cmds_ptr, s0, n_cmds, tid, lane, wid);
-
-    let e0 = tid;
-    let e1_raw = tid + bdim;
-    let e2_raw = tid + int_shl(bdim, 1u32);
-    let e3_raw = e2_raw + bdim;
-    let has0 = if(e0 < n_exps) { 1u32 } else { 0u32 };
-    let has1 = if(e1_raw < n_exps) { 1u32 } else { 0u32 };
-    let has2 = if(e2_raw < n_exps) { 1u32 } else { 0u32 };
-    let has3 = if(e3_raw < n_exps) { 1u32 } else { 0u32 };
-    let e0c = if(has0 != 0u32) { e0 } else { 0u32 };
-    let e1 = if(has1 != 0u32) { e1_raw } else { 0u32 };
-    let e2 = if(has2 != 0u32) { e2_raw } else { 0u32 };
-    let e3 = if(has3 != 0u32) { e3_raw } else { 0u32 };
-
-    let (out0, out1, out2, out3) = gpu_eval_smem_vm4(tier, cmds_ptr, s0, n_cmds, inputs_ptr, e0c, e1, e2, e3, n_exps);
-    let tgt0 = gpu_ld_global_f32(targets_ptr, e0c as u64);
-    let tgt1 = gpu_ld_global_f32(targets_ptr, e1 as u64);
-    let tgt2 = gpu_ld_global_f32(targets_ptr, e2 as u64);
-    let tgt3 = gpu_ld_global_f32(targets_ptr, e3 as u64);
-    let ov0 = gpu_is_valid_f32(out0); let tv0 = gpu_is_valid_f32(tgt0);
-    let ov1 = gpu_is_valid_f32(out1); let tv1 = gpu_is_valid_f32(tgt1);
-    let ov2 = gpu_is_valid_f32(out2); let tv2 = gpu_is_valid_f32(tgt2);
-    let ov3 = gpu_is_valid_f32(out3); let tv3 = gpu_is_valid_f32(tgt3);
-    let bv0 = if(has0 != 0u32 and { ov0 != 0u32 } and { tv0 != 0u32 }) { 1u32 } else { 0u32 };
-    let bi0 = if(has0 != 0u32 and { ov0 == 0u32 } and { tv0 == 0u32 }) { 1u32 } else { 0u32 };
-    let bv1 = if(has1 != 0u32 and { ov1 != 0u32 } and { tv1 != 0u32 }) { 1u32 } else { 0u32 };
-    let bi1 = if(has1 != 0u32 and { ov1 == 0u32 } and { tv1 == 0u32 }) { 1u32 } else { 0u32 };
-    let bv2 = if(has2 != 0u32 and { ov2 != 0u32 } and { tv2 != 0u32 }) { 1u32 } else { 0u32 };
-    let bi2 = if(has2 != 0u32 and { ov2 == 0u32 } and { tv2 == 0u32 }) { 1u32 } else { 0u32 };
-    let bv3 = if(has3 != 0u32 and { ov3 != 0u32 } and { tv3 != 0u32 }) { 1u32 } else { 0u32 };
-    let bi3 = if(has3 != 0u32 and { ov3 == 0u32 } and { tv3 == 0u32 }) { 1u32 } else { 0u32 };
-
-    let o0 = FastF32 { val: if(bv0 != 0u32) { out0 } else { 0.0f32 } };
-    let t0 = FastF32 { val: if(bv0 != 0u32) { tgt0 } else { 0.0f32 } };
-    let o1 = FastF32 { val: if(bv1 != 0u32) { out1 } else { 0.0f32 } };
-    let t1 = FastF32 { val: if(bv1 != 0u32) { tgt1 } else { 0.0f32 } };
-    let o2 = FastF32 { val: if(bv2 != 0u32) { out2 } else { 0.0f32 } };
-    let t2 = FastF32 { val: if(bv2 != 0u32) { tgt2 } else { 0.0f32 } };
-    let o3 = FastF32 { val: if(bv3 != 0u32) { out3 } else { 0.0f32 } };
-    let t3 = FastF32 { val: if(bv3 != 0u32) { tgt3 } else { 0.0f32 } };
-
-    let (mode, vc_total, inv_match) = gpu_corr_pass1(
-        (bv0 + bv1 + bv2 + bv3) + int_shl(bi0 + bi1 + bi2 + bi3, 16u32),
-        ((o0 + o1) + (o2 + o3)).val,
-        ((o0 * o0 + o1 * o1) + (o2 * o2 + o3 * o3)).val,
-        ((o0 * t0 + o1 * t1) + (o2 * t2 + o3 * t3)).val,
-        lane, wid, nwarps, n_exps, t_ss_bits, rewards_ptr, org
-    );
-    when(mode != 0u32) {
-        when(mode == 2u32) { gpu_corr_fill_mean_t(((t0 + t1) + (t2 + t3)).val, lane, wid, nwarps, vc_total) };
-        let mean_o = FastF32 { val: gpu_ld_shared_f32(SMEM_MEANS) };
-        let mean_t = FastF32 { val: gpu_ld_shared_f32(SMEM_MEANS + 4u32) };
-        let dx0 = if(bv0 != 0u32) { FastF32 { val: out0 } - mean_o } else { FastF32 { val: 0.0f32 } };
-        let dy0 = if(bv0 != 0u32) { FastF32 { val: tgt0 } - mean_t } else { FastF32 { val: 0.0f32 } };
-        let dx1 = if(bv1 != 0u32) { FastF32 { val: out1 } - mean_o } else { FastF32 { val: 0.0f32 } };
-        let dy1 = if(bv1 != 0u32) { FastF32 { val: tgt1 } - mean_t } else { FastF32 { val: 0.0f32 } };
-        let dx2 = if(bv2 != 0u32) { FastF32 { val: out2 } - mean_o } else { FastF32 { val: 0.0f32 } };
-        let dy2 = if(bv2 != 0u32) { FastF32 { val: tgt2 } - mean_t } else { FastF32 { val: 0.0f32 } };
-        let dx3 = if(bv3 != 0u32) { FastF32 { val: out3 } - mean_o } else { FastF32 { val: 0.0f32 } };
-        let dy3 = if(bv3 != 0u32) { FastF32 { val: tgt3 } - mean_t } else { FastF32 { val: 0.0f32 } };
-        let (sxy, sxx, syy) = gpu_corr_pass2_reduce(
-            ((dx0 * dy0 + dx1 * dy1) + (dx2 * dy2 + dx3 * dy3)).val,
-            ((dx0 * dx0 + dx1 * dx1) + (dx2 * dx2 + dx3 * dx3)).val,
-            ((dy0 * dy0 + dy1 * dy1) + (dy2 * dy2 + dy3 * dy3)).val,
-            lane, wid, nwarps
+    let gdim = gpu_gdim_x();
+    let mut wi = gpu_bid_x();
+    while({ wi < n_mid }) {
+        let org = gpu_ld_global_u32(wl_ptr, wi as u64);
+        let s0 = gpu_ld_global_u32(offsets_ptr, org as u64);
+        let n_cmds = int_and(gpu_ld_global_u32(lens_ptr, org as u64), 65535u32);
+        gpu_smem_load_cmds(cmds_ptr, s0, n_cmds, true, tid);
+        let (out0, out1, out2, out3) = gpu_eval_smem_vm4_mid(inputs_ptr, tid);
+        gpu_corr_score_4x(
+            out0, out1, out2, out3, targets_ptr, rewards_ptr,
+            tid, lane, wid, org, t_ss_bits
         );
-        let need_sse = gpu_ld_shared_u32(SMEM_MEANS + 12u32);
-        let mut sse = 0.0f32;
-        when(need_sse != 0u32) {
-            let slope = FastF32 { val: gpu_ld_shared_f32(SMEM_MEANS + 8u32) };
-            let r0 = if(bv0 != 0u32) { (FastF32 { val: 0.0f32 } - slope).fma(dx0, dy0) } else { FastF32 { val: 0.0f32 } };
-            let r1 = if(bv1 != 0u32) { (FastF32 { val: 0.0f32 } - slope).fma(dx1, dy1) } else { FastF32 { val: 0.0f32 } };
-            let r2 = if(bv2 != 0u32) { (FastF32 { val: 0.0f32 } - slope).fma(dx2, dy2) } else { FastF32 { val: 0.0f32 } };
-            let r3 = if(bv3 != 0u32) { (FastF32 { val: 0.0f32 } - slope).fma(dx3, dy3) } else { FastF32 { val: 0.0f32 } };
-            let w_sse = warp_reduce_sum_f32(((r0 * r0 + r1 * r1) + (r2 * r2 + r3 * r3)).val);
-            when(lane == 0u32) { gpu_st_shared_f32(SMEM_WA + int_shl(wid, 2u32), w_sse) };
-            gpu_syncthreads();
-            when(wid == 0u32) {
-                let l_sse = if(lane < nwarps) { gpu_ld_shared_f32(SMEM_WA + int_shl(lane, 2u32)) } else { 0.0f32 };
-                sse = warp_reduce_sum_f32(l_sse)
-            }
+        gpu_syncthreads();
+        wi = wi + gdim
+    }
+    }
+}
+
+#[gpu_kernel]
+#[launch_bounds(128, 5)]
+#[smem(18432)]
+#[fast_math]
+#[uniform]
+#[threaded]
+#[readonly(0, 1, 2, 3, 4, 6, 7)]
+pub fn beagle_eval_corr_slow_wl(
+    offsets_ptr: u64,
+    lens_ptr: u64,
+    cmds_ptr: u64,
+    inputs_ptr: u64,
+    targets_ptr: u64,
+    rewards_ptr: u64,
+    wl_ptr: u64,
+    wl_cnt_ptr: u64,
+    n_exps: u32,
+    t_ss_bits: u32,
+    cap_orgs: u32
+) {
+    unsafe {
+    let n_slow_raw = gpu_ld_global_u32(wl_cnt_ptr, 1u64);
+    let n_slow = if(n_slow_raw > cap_orgs) { cap_orgs } else { n_slow_raw };
+    let tid = gpu_tid_x();
+    let lane = gpu_lane_id();
+    let wid = gpu_warp_id();
+    let gdim = gpu_gdim_x();
+    let mut wi = gpu_bid_x();
+    while({ wi < n_slow }) {
+        let org = gpu_ld_global_u32(wl_ptr, (cap_orgs - 1u32 - wi) as u64);
+        let raw_len = gpu_ld_global_u32(lens_ptr, org as u64);
+        let tier = int_shr(raw_len, 16u32);
+        when(tier == 3u32) {
+            let s0 = gpu_ld_global_u32(offsets_ptr, org as u64);
+            let n_cmds = int_and(raw_len, 65535u32);
+            gpu_smem_load_cmds(cmds_ptr, s0, n_cmds, true, tid);
+            let (out0, out1, out2, out3) = gpu_eval_smem_vm4_mid8(inputs_ptr, tid);
+            gpu_corr_score_4x(
+                out0, out1, out2, out3, targets_ptr, rewards_ptr,
+                tid, lane, wid, org, t_ss_bits
+            );
+            gpu_syncthreads()
         };
-        gpu_corr_finish(sxy, sxx, syy, sse, need_sse, vc_total, inv_match, n_exps, tid, rewards_ptr, org)
+        wi = wi + gdim
+    }
+    }
+}
+
+#[gpu_kernel]
+#[launch_bounds(128, 4)]
+#[smem(24576)]
+#[fast_math]
+#[uniform]
+#[threaded]
+#[readonly(0, 1, 2, 3, 4, 6, 7)]
+pub fn beagle_eval_corr_deep_wl(
+    offsets_ptr: u64,
+    lens_ptr: u64,
+    cmds_ptr: u64,
+    inputs_ptr: u64,
+    targets_ptr: u64,
+    rewards_ptr: u64,
+    wl_ptr: u64,
+    wl_cnt_ptr: u64,
+    n_exps: u32,
+    t_ss_bits: u32,
+    cap_orgs: u32
+) {
+    unsafe {
+    let n_slow_raw = gpu_ld_global_u32(wl_cnt_ptr, 1u64);
+    let n_slow = if(n_slow_raw > cap_orgs) { cap_orgs } else { n_slow_raw };
+    let tid = gpu_tid_x();
+    let lane = gpu_lane_id();
+    let wid = gpu_warp_id();
+    let gdim = gpu_gdim_x();
+    let mut wi = gpu_bid_x();
+    while({ wi < n_slow }) {
+        let org = gpu_ld_global_u32(wl_ptr, (cap_orgs - 1u32 - wi) as u64);
+        let raw_len = gpu_ld_global_u32(lens_ptr, org as u64);
+        let tier = int_shr(raw_len, 16u32);
+        when(tier != 3u32) {
+            let s0 = gpu_ld_global_u32(offsets_ptr, org as u64);
+            let n_cmds = int_and(raw_len, 65535u32);
+            gpu_smem_load_cmds(cmds_ptr, s0, n_cmds, tier == 4u32, tid);
+            let (out0, out1, out2, out3) = gpu_eval_vm4_deep(tier, cmds_ptr, s0, n_cmds, inputs_ptr, tid, tid, tid + 128u32, tid + 256u32, tid + 384u32, 512u32);
+            gpu_corr_score_4x(
+                out0, out1, out2, out3, targets_ptr, rewards_ptr,
+                tid, lane, wid, org, t_ss_bits
+            );
+            gpu_syncthreads()
+        };
+        wi = wi + gdim
+    }
     }
 }
 
@@ -2292,6 +3095,7 @@ pub fn beagle_eval_std_res_1x(
     n_exps: u32,
     org_base: u32
 ) {
+    unsafe {
     let org = org_base + gpu_bid_x();
     let tid = gpu_tid_x();
     let bdim = gpu_bdim_x();
@@ -2300,8 +3104,10 @@ pub fn beagle_eval_std_res_1x(
     let nwarps = int_shr(bdim + 31u32, 5u32);
 
     let s0 = gpu_ld_global_u32(offsets_ptr, org as u64);
-    let n_cmds = gpu_ld_global_u32(lens_ptr, org as u64);
-    let tier = gpu_smem_load_and_tier(cmds_ptr, s0, n_cmds, tid, lane, wid);
+    let raw_len = gpu_ld_global_u32(lens_ptr, org as u64);
+    let n_cmds = int_and(raw_len, 65535u32);
+    let tier = int_shr(raw_len, 16u32);
+    gpu_smem_load_cmds(cmds_ptr, s0, n_cmds, tier >= 1u32 and { tier <= 3u32 }, tid);
 
     let has0 = if(tid < n_exps) { 1u32 } else { 0u32 };
     let e0 = if(has0 != 0u32) { tid } else { 0u32 };
@@ -2311,6 +3117,7 @@ pub fn beagle_eval_std_res_1x(
 
     let total = block_reduce_sum_u32(sc0 as u32, lane, wid, nwarps, SMEM_WA);
     when(tid == 0u32) { gpu_st_global_u32(rewards_ptr, org as u64, total) }
+    }
 }
 
 #[gpu_kernel]
@@ -2331,6 +3138,7 @@ pub fn beagle_eval_std_res_2x(
     n_exps: u32,
     org_base: u32
 ) {
+    unsafe {
     let org = org_base + gpu_bid_x();
     let tid = gpu_tid_x();
     let bdim = gpu_bdim_x();
@@ -2339,8 +3147,10 @@ pub fn beagle_eval_std_res_2x(
     let nwarps = int_shr(bdim + 31u32, 5u32);
 
     let s0 = gpu_ld_global_u32(offsets_ptr, org as u64);
-    let n_cmds = gpu_ld_global_u32(lens_ptr, org as u64);
-    let tier = gpu_smem_load_and_tier(cmds_ptr, s0, n_cmds, tid, lane, wid);
+    let raw_len = gpu_ld_global_u32(lens_ptr, org as u64);
+    let n_cmds = int_and(raw_len, 65535u32);
+    let tier = int_shr(raw_len, 16u32);
+    gpu_smem_load_cmds(cmds_ptr, s0, n_cmds, tier >= 1u32 and { tier <= 3u32 }, tid);
 
     let e0 = tid;
     let e1_raw = tid + bdim;
@@ -2355,11 +3165,32 @@ pub fn beagle_eval_std_res_2x(
 
     let total = block_reduce_sum_u32((sc0 + sc1) as u32, lane, wid, nwarps, SMEM_WA);
     when(tid == 0u32) { gpu_st_global_u32(rewards_ptr, org as u64, total) }
+    }
+}
+
+#[inline(always)]
+#[fast_math]
+unsafe fn gpu_std_score_4x(
+    out0: f32, out1: f32, out2: f32, out3: f32,
+    targets_ptr: u64, rewards_ptr: u64,
+    tid: u32, lane: u32, wid: u32, org: u32
+) {
+    let t_ptr = targets_ptr + ((tid as u64) * 4u64);
+    let tgt0 = gpu_ld_global_f32(t_ptr, 0u64);
+    let tgt1 = gpu_ld_global_f32(t_ptr, 128u64);
+    let tgt2 = gpu_ld_global_f32(t_ptr, 256u64);
+    let tgt3 = gpu_ld_global_f32(t_ptr, 384u64);
+    let sc0 = gpu_std_point_score(out0, tgt0);
+    let sc1 = gpu_std_point_score(out1, tgt1);
+    let sc2 = gpu_std_point_score(out2, tgt2);
+    let sc3 = gpu_std_point_score(out3, tgt3);
+    let total = block_reduce_sum_u32(((sc0 + sc1) + (sc2 + sc3)) as u32, lane, wid, 4u32, SMEM4_WA);
+    when(tid == 0u32) { gpu_st_global_u32(rewards_ptr, org as u64, total) }
 }
 
 #[gpu_kernel]
-#[launch_bounds(128, 4)]
-#[smem(2048)]
+#[launch_bounds(128, 10)]
+#[smem(9216)]
 #[fast_math]
 #[uniform]
 #[threaded]
@@ -2371,46 +3202,173 @@ pub fn beagle_eval_std_res_4x(
     inputs_ptr: u64,
     targets_ptr: u64,
     rewards_ptr: u64,
-    n_inputs: u32,
+    wl_ptr: u64,
+    wl_cnt_ptr: u64,
     n_exps: u32,
-    org_base: u32
+    org_base: u32,
+    cap_orgs: u32
 ) {
+    unsafe {
     let org = org_base + gpu_bid_x();
     let tid = gpu_tid_x();
-    let bdim = gpu_bdim_x();
+    let raw_len = gpu_ld_global_u32(lens_ptr, org as u64);
+    let tier = int_shr(raw_len, 16u32);
+    if(tier == 1u32) {
+        let s0 = gpu_ld_global_u32(offsets_ptr, org as u64);
+        let n_cmds = int_and(raw_len, 65535u32);
+        gpu_smem_load_cmds_clip(cmds_ptr, s0, n_cmds, tid);
+        let (out0, out1, out2, out3) = gpu_eval_smem_vm4_lean5(inputs_ptr, tid);
+        gpu_std_score_4x(
+            out0, out1, out2, out3, targets_ptr, rewards_ptr,
+            tid, gpu_lane_id(), gpu_warp_id(), org
+        )
+    } else when(tid == 0u32) {
+        if(tier == 2u32) {
+            let slot = gpu_atomic_add_u32(wl_cnt_ptr, 0u64, 1u32);
+            when(slot < cap_orgs) { gpu_st_global_u32(wl_ptr, slot as u64, org) }
+        } else {
+            let slot = gpu_atomic_add_u32(wl_cnt_ptr, 1u64, 1u32);
+            when(slot < cap_orgs) { gpu_st_global_u32(wl_ptr, (cap_orgs - 1u32 - slot) as u64, org) }
+        }
+    }
+    }
+}
+
+#[gpu_kernel]
+#[launch_bounds(128, 8)]
+#[smem(9216)]
+#[fast_math]
+#[uniform]
+#[threaded]
+#[readonly(0, 1, 2, 3, 4, 6, 7)]
+pub fn beagle_eval_std_mid_wl(
+    offsets_ptr: u64,
+    lens_ptr: u64,
+    cmds_ptr: u64,
+    inputs_ptr: u64,
+    targets_ptr: u64,
+    rewards_ptr: u64,
+    wl_ptr: u64,
+    wl_cnt_ptr: u64,
+    n_exps: u32,
+    cap_orgs: u32
+) {
+    unsafe {
+    let n_mid_raw = gpu_ld_global_u32(wl_cnt_ptr, 0u64);
+    let n_mid = if(n_mid_raw > cap_orgs) { cap_orgs } else { n_mid_raw };
+    let tid = gpu_tid_x();
     let lane = gpu_lane_id();
     let wid = gpu_warp_id();
-    let nwarps = int_shr(bdim + 31u32, 5u32);
+    let gdim = gpu_gdim_x();
+    let mut wi = gpu_bid_x();
+    while({ wi < n_mid }) {
+        let org = gpu_ld_global_u32(wl_ptr, wi as u64);
+        let s0 = gpu_ld_global_u32(offsets_ptr, org as u64);
+        let n_cmds = int_and(gpu_ld_global_u32(lens_ptr, org as u64), 65535u32);
+        gpu_smem_load_cmds(cmds_ptr, s0, n_cmds, true, tid);
+        let (out0, out1, out2, out3) = gpu_eval_smem_vm4_mid(inputs_ptr, tid);
+        gpu_std_score_4x(
+            out0, out1, out2, out3, targets_ptr, rewards_ptr,
+            tid, lane, wid, org
+        );
+        gpu_syncthreads();
+        wi = wi + gdim
+    }
+    }
+}
 
-    let s0 = gpu_ld_global_u32(offsets_ptr, org as u64);
-    let n_cmds = gpu_ld_global_u32(lens_ptr, org as u64);
-    let tier = gpu_smem_load_and_tier(cmds_ptr, s0, n_cmds, tid, lane, wid);
+#[gpu_kernel]
+#[launch_bounds(128, 5)]
+#[smem(18432)]
+#[fast_math]
+#[uniform]
+#[threaded]
+#[readonly(0, 1, 2, 3, 4, 6, 7)]
+pub fn beagle_eval_std_slow_wl(
+    offsets_ptr: u64,
+    lens_ptr: u64,
+    cmds_ptr: u64,
+    inputs_ptr: u64,
+    targets_ptr: u64,
+    rewards_ptr: u64,
+    wl_ptr: u64,
+    wl_cnt_ptr: u64,
+    n_exps: u32,
+    cap_orgs: u32
+) {
+    unsafe {
+    let n_slow_raw = gpu_ld_global_u32(wl_cnt_ptr, 1u64);
+    let n_slow = if(n_slow_raw > cap_orgs) { cap_orgs } else { n_slow_raw };
+    let tid = gpu_tid_x();
+    let lane = gpu_lane_id();
+    let wid = gpu_warp_id();
+    let gdim = gpu_gdim_x();
+    let mut wi = gpu_bid_x();
+    while({ wi < n_slow }) {
+        let org = gpu_ld_global_u32(wl_ptr, (cap_orgs - 1u32 - wi) as u64);
+        let raw_len = gpu_ld_global_u32(lens_ptr, org as u64);
+        let tier = int_shr(raw_len, 16u32);
+        when(tier == 3u32) {
+            let s0 = gpu_ld_global_u32(offsets_ptr, org as u64);
+            let n_cmds = int_and(raw_len, 65535u32);
+            gpu_smem_load_cmds(cmds_ptr, s0, n_cmds, true, tid);
+            let (out0, out1, out2, out3) = gpu_eval_smem_vm4_mid8(inputs_ptr, tid);
+            gpu_std_score_4x(
+                out0, out1, out2, out3, targets_ptr, rewards_ptr,
+                tid, lane, wid, org
+            );
+            gpu_syncthreads()
+        };
+        wi = wi + gdim
+    }
+    }
+}
 
-    let e0 = tid;
-    let e1_raw = tid + bdim;
-    let e2_raw = tid + int_shl(bdim, 1u32);
-    let e3_raw = e2_raw + bdim;
-    let has0 = if(e0 < n_exps) { 1u32 } else { 0u32 };
-    let has1 = if(e1_raw < n_exps) { 1u32 } else { 0u32 };
-    let has2 = if(e2_raw < n_exps) { 1u32 } else { 0u32 };
-    let has3 = if(e3_raw < n_exps) { 1u32 } else { 0u32 };
-    let e0c = if(has0 != 0u32) { e0 } else { 0u32 };
-    let e1 = if(has1 != 0u32) { e1_raw } else { 0u32 };
-    let e2 = if(has2 != 0u32) { e2_raw } else { 0u32 };
-    let e3 = if(has3 != 0u32) { e3_raw } else { 0u32 };
-
-    let (out0, out1, out2, out3) = gpu_eval_smem_vm4(tier, cmds_ptr, s0, n_cmds, inputs_ptr, e0c, e1, e2, e3, n_exps);
-    let tgt0 = gpu_ld_global_f32(targets_ptr, e0c as u64);
-    let tgt1 = gpu_ld_global_f32(targets_ptr, e1 as u64);
-    let tgt2 = gpu_ld_global_f32(targets_ptr, e2 as u64);
-    let tgt3 = gpu_ld_global_f32(targets_ptr, e3 as u64);
-    let sc0 = if(has0 != 0u32) { gpu_std_point_score(out0, tgt0) } else { 0i32 };
-    let sc1 = if(has1 != 0u32) { gpu_std_point_score(out1, tgt1) } else { 0i32 };
-    let sc2 = if(has2 != 0u32) { gpu_std_point_score(out2, tgt2) } else { 0i32 };
-    let sc3 = if(has3 != 0u32) { gpu_std_point_score(out3, tgt3) } else { 0i32 };
-
-    let total = block_reduce_sum_u32(((sc0 + sc1) + (sc2 + sc3)) as u32, lane, wid, nwarps, SMEM_WA);
-    when(tid == 0u32) { gpu_st_global_u32(rewards_ptr, org as u64, total) }
+#[gpu_kernel]
+#[launch_bounds(128, 4)]
+#[smem(24576)]
+#[fast_math]
+#[uniform]
+#[threaded]
+#[readonly(0, 1, 2, 3, 4, 6, 7)]
+pub fn beagle_eval_std_deep_wl(
+    offsets_ptr: u64,
+    lens_ptr: u64,
+    cmds_ptr: u64,
+    inputs_ptr: u64,
+    targets_ptr: u64,
+    rewards_ptr: u64,
+    wl_ptr: u64,
+    wl_cnt_ptr: u64,
+    n_exps: u32,
+    cap_orgs: u32
+) {
+    unsafe {
+    let n_slow_raw = gpu_ld_global_u32(wl_cnt_ptr, 1u64);
+    let n_slow = if(n_slow_raw > cap_orgs) { cap_orgs } else { n_slow_raw };
+    let tid = gpu_tid_x();
+    let lane = gpu_lane_id();
+    let wid = gpu_warp_id();
+    let gdim = gpu_gdim_x();
+    let mut wi = gpu_bid_x();
+    while({ wi < n_slow }) {
+        let org = gpu_ld_global_u32(wl_ptr, (cap_orgs - 1u32 - wi) as u64);
+        let raw_len = gpu_ld_global_u32(lens_ptr, org as u64);
+        let tier = int_shr(raw_len, 16u32);
+        when(tier != 3u32) {
+            let s0 = gpu_ld_global_u32(offsets_ptr, org as u64);
+            let n_cmds = int_and(raw_len, 65535u32);
+            gpu_smem_load_cmds(cmds_ptr, s0, n_cmds, tier == 4u32, tid);
+            let (out0, out1, out2, out3) = gpu_eval_vm4_deep(tier, cmds_ptr, s0, n_cmds, inputs_ptr, tid, tid, tid + 128u32, tid + 256u32, tid + 384u32, 512u32);
+            gpu_std_score_4x(
+                out0, out1, out2, out3, targets_ptr, rewards_ptr,
+                tid, lane, wid, org
+            );
+            gpu_syncthreads()
+        };
+        wi = wi + gdim
+    }
+    }
 }
 
 // ---------------------------------------------------------------- Kernels 4 & 5: Lock-Free 101-Bucket Front 0 + Best/Shortest Reduction
@@ -2431,6 +3389,7 @@ pub fn beagle_reduce_front_p1(
     n_orgs: u32,
     near_perf: i32
 ) {
+    unsafe {
     let tid = gpu_tid_x();
     let bid = gpu_bid_x();
     let stride = int_shl(gpu_gdim_x(), 5u32);
@@ -2455,7 +3414,7 @@ pub fn beagle_reduce_front_p1(
 
     let mut i = int_shl(bid, 5u32) + tid;
     while({ i < n_orgs }) {
-        let len = gpu_ld_global_u32(lens_ptr, i as u64);
+        let len = int_and(gpu_ld_global_u32(lens_ptr, i as u64), 65535u32);
         let sc = gpu_ld_global_u32(scores_ptr, i as u64) as i32;
         when(len > 0u32 and { len <= 100u32 }) {
             let off = int_shl(int_shl(len, 5u32) + tid, 3u32);
@@ -2532,6 +3491,7 @@ pub fn beagle_reduce_front_p1(
         gpu_st_global_u32(partial_ptr, pbase + 206u64, gss as u32);
         gpu_st_global_u32(partial_ptr, pbase + 207u64, gsi)
     }
+    }
 }
 
 // Pass 2 (`grid=1, block=128`): merges `n_blocks` partial tables into 1 final 208-u32 (832 B) result!
@@ -2539,6 +3499,7 @@ pub fn beagle_reduce_front_p1(
 #[launch_bounds(128, 1)]
 #[readonly(0)]
 pub fn beagle_reduce_front_p2(partial_ptr: u64, out_ptr: u64, n_blocks: u32) {
+    unsafe {
     let tid = gpu_tid_x();
     when(tid <= 100u32) {
         let mut bs = 1i32;
@@ -2582,6 +3543,7 @@ pub fn beagle_reduce_front_p2(partial_ptr: u64, out_ptr: u64, n_blocks: u32) {
         gpu_st_global_u32(out_ptr, 206u64, gss as u32);
         gpu_st_global_u32(out_ptr, 207u64, gsi)
     }
+    }
 }
 
 // ---------------------------------------------------------------- Kernel 6: Random Microcosm + Partner Candidate Sampler
@@ -2597,37 +3559,41 @@ pub fn beagle_sample_meta(
     n_orgs: u32,
     n_samples: u32
 ) {
+    unsafe {
     let k = gpu_bid_x() * gpu_bdim_x() + gpu_tid_x();
     when(k < n_samples and { n_orgs > 0u32 }) {
         let s0 = int_xor(seed as u32, int_shr(seed, 32u64) as u32);
         let s1 = g_pcg_step(int_wrapping_add(s0, int_wrapping_mul(k + 1u32, 747796405u32)));
         let idx = g_bound_u32(g_pcg_out(s1), n_orgs);
-        let len = gpu_ld_global_u32(lens_ptr, idx as u64);
+        let len = int_and(gpu_ld_global_u32(lens_ptr, idx as u64), 65535u32);
         let sc = gpu_ld_global_u32(scores_ptr, idx as u64);
         let base = (k * 3u32) as u64;
         gpu_st_global_u32(out_ptr, base, idx);
         gpu_st_global_u32(out_ptr, base + 1u64, len);
         gpu_st_global_u32(out_ptr, base + 2u64, sc)
     }
+    }
 }
 
 // ---------------------------------------------------------------- Kernel 7: Conflict-Free 32-Bucket Pareto Layer Histogram
 
 #[inline(always)]
-fn g_estimate_layer(len: u32, score: i32, layer_cuts_ptr: u64, nl: u32) -> u32 {
-    let mut out = if(nl > 0u32) { nl - 1u32 } else { 0u32 };
-    let mut found = 0u32;
-    let mut l = 0u32;
-    while({ l < nl and { found == 0u32 } }) {
-        let cut = gpu_ld_global_u32(layer_cuts_ptr, ((l * 101u32) + len) as u64) as i32;
-        if(score > cut) { out = l; found = 1u32 } else { l = l + 1u32 }
-    };
-    out
+unsafe fn g_estimate_layer(len: u32, score: i32, layer_cuts_ptr: u64, nl: u32) -> u32 {
+    if(nl <= 1u32) { 0u32 } else {
+        let mut lo = 0u32;
+        let mut hi = nl - 1u32;
+        while({ lo < hi }) {
+            let mid = int_shr(lo + hi, 1u32);
+            let cut = gpu_ld_global_u32(layer_cuts_ptr, ((mid * 101u32) + len) as u64) as i32;
+            if(score > cut) { hi = mid } else { lo = mid + 1u32 }
+        };
+        lo
+    }
 }
 
 #[gpu_kernel]
-#[launch_bounds(32, 4)]
-#[smem(4096)]
+#[launch_bounds(128, 8)]
+#[smem(256)]
 #[readonly(0, 1, 2, 3)]
 pub fn beagle_count_layers(
     lens_ptr: u64,
@@ -2638,44 +3604,35 @@ pub fn beagle_count_layers(
     n_orgs: u32,
     nl: u32
 ) {
+    unsafe {
     let tid = gpu_tid_x();
     let bid = gpu_bid_x();
-    let stride = int_shl(gpu_gdim_x(), 5u32);
+    let stride = int_shl(gpu_gdim_x(), 7u32);
 
-    // Zero thread-private 32-bucket striped histogram in smem (`32 × 32 × 4B = 4096 B`)
-    let mut b = 0u32;
-    while({ b < 32u32 }) {
-        gpu_st_shared_u32(int_shl(int_shl(b, 5u32) + tid, 2u32), 0u32);
-        b = b + 1u32
-    };
+    when(tid < 32u32) { gpu_st_shared_u32(int_shl(tid, 2u32), 0u32) };
+    gpu_syncthreads();
 
-    let mut i = int_shl(bid, 5u32) + tid;
+    let mut i = int_shl(bid, 7u32) + tid;
     while({ i < n_orgs }) {
-        let len = gpu_ld_global_u32(lens_ptr, i as u64);
+        let len = int_and(gpu_ld_global_u32(lens_ptr, i as u64), 65535u32);
         when(len > 0u32 and { len <= 100u32 }) {
             let fi = gpu_ld_global_u32(front_idx_ptr, len as u64);
             when(fi != i) {
                 let sc = gpu_ld_global_u32(scores_ptr, i as u64) as i32;
                 let ly = g_estimate_layer(len, sc, layer_cuts_ptr, nl);
-                let off = int_shl(int_shl(ly, 5u32) + tid, 2u32);
-                gpu_st_shared_u32(off, gpu_ld_shared_u32(off) + 1u32)
+                let _ = gpu_atomic_add_shared_u32(int_shl(ly, 2u32), 1u32); ()
             }
         };
         i = i + stride
     };
     gpu_syncthreads();
 
-    // Thread `tid` (0..31) reduces layer `tid` across 32 lanes and does ONE global atomic!
     when(tid < nl) {
-        let mut sum = 0u32;
-        let mut lane = 0u32;
-        while({ lane < 32u32 }) {
-            sum = sum + gpu_ld_shared_u32(int_shl(int_shl(tid, 5u32) + lane, 2u32));
-            lane = lane + 1u32
-        };
+        let sum = gpu_ld_shared_u32(int_shl(tid, 2u32));
         when(sum > 0u32) {
             let _ = gpu_atomic_add_u32(counts_ptr, tid as u64, sum); ()
         }
+    }
     }
 }
 
@@ -2697,6 +3654,7 @@ pub fn beagle_pack_partners(
     n_partners: u32,
     max_p_cmds: u32
 ) {
+    unsafe {
     let tid = gpu_tid_x();
     let p = int_shl(gpu_bid_x(), 5u32) + tid;
     let active = p < n_partners;
@@ -2705,7 +3663,7 @@ pub fn beagle_pack_partners(
     when(active) {
         let org = gpu_ld_global_u32(partner_idxs_ptr, p as u64);
         s0 = gpu_ld_global_u32(src_offsets_ptr, org as u64);
-        len = gpu_ld_global_u32(src_lens_ptr, org as u64)
+        len = int_and(gpu_ld_global_u32(src_lens_ptr, org as u64), 65535u32)
     };
     let dst_off = warp_alloc_u32(counters_ptr, 0u64, if(active) { len } else { 0u32 }, tid);
     when(active) {
@@ -2722,12 +3680,13 @@ pub fn beagle_pack_partners(
             gpu_st_global_u32(dst_lens_ptr, p as u64, 0u32)
         }
     }
+    }
 }
 
 // ---------------------------------------------------------------- Kernel 9A: 100%-Parallel Front 0 Reproduction (1 Thread = 1 Child!)
 
 #[inline(always)]
-fn gbuf_load_parent(tid: u32, src_cmds_ptr: u64, s0: u32, len0: u32) {
+unsafe fn gbuf_load_parent(tid: u32, src_cmds_ptr: u64, s0: u32, len0: u32) {
     let mut cp = 0u32;
     let mut k = 0u32;
     while({ k < len0 }) {
@@ -2778,6 +3737,7 @@ pub fn beagle_reproduce_front(
     max_orgs: u32,
     max_cmds: u32
 ) {
+    unsafe {
     let tid = gpu_tid_x();
     let bid = gpu_bid_x();
     let child_id = int_shl(bid, 5u32) + tid;
@@ -2792,7 +3752,7 @@ pub fn beagle_reproduce_front(
         };
         let parent_org = gpu_ld_global_u32(front_orgs_ptr, lo as u64);
         let s0 = gpu_ld_global_u32(src_offsets_ptr, parent_org as u64);
-        let len0 = gpu_ld_global_u32(src_lens_ptr, parent_org as u64);
+        let len0 = int_and(gpu_ld_global_u32(src_lens_ptr, parent_org as u64), 65535u32);
         when(len0 > 0u32 and { len0 <= 100u32 }) {
             g_st_init(tid, int_wrapping_add(seed, int_wrapping_mul((child_id as u64) + 1u64, 11400714819323198485u64)));
             gbuf_load_parent(tid, src_cmds_ptr, s0, len0);
@@ -2820,16 +3780,13 @@ pub fn beagle_reproduce_front(
     when(valid_org) {
         if(cmd_off + clen <= max_cmds) {
             gpu_st_global_u32(dst_offsets_ptr, org_idx as u64, cmd_off);
-            gpu_st_global_u32(dst_lens_ptr, org_idx as u64, clen);
-            let mut k = 0u32;
-            while({ k < clen }) {
-                gpu_st_global_u64(dst_cmds_ptr, (cmd_off + k) as u64, gbuf_unpack(tid, gbuf_ld(tid, k)));
-                k = k + 1u32
-            }
+            let packed_len = gbuf_unpack_and_tier(tid, dst_cmds_ptr, cmd_off, clen);
+            gpu_st_global_u32(dst_lens_ptr, org_idx as u64, packed_len)
         } else {
             gpu_st_global_u32(dst_offsets_ptr, org_idx as u64, 0u32);
             gpu_st_global_u32(dst_lens_ptr, org_idx as u64, 0u32)
         }
+    }
     }
 }
 
@@ -2853,12 +3810,13 @@ pub fn beagle_plan_layer_children(
     nl: u32,
     max_work: u32
 ) {
+    unsafe {
     let tid = gpu_tid_x();
     let lane = gpu_lane_id();
     let org = int_shl(gpu_bid_x(), 8u32) + tid;
     let mut n_ch = 0u32;
     when(org < n_orgs) {
-        let len0 = gpu_ld_global_u32(src_lens_ptr, org as u64);
+        let len0 = int_and(gpu_ld_global_u32(src_lens_ptr, org as u64), 65535u32);
         when(len0 > 0u32 and { len0 <= 100u32 }) {
             let fi = gpu_ld_global_u32(front_idx_ptr, len0 as u64);
             when(fi != org) {
@@ -2892,13 +3850,14 @@ pub fn beagle_plan_layer_children(
         when(slot < max_work) { gpu_st_global_u32(work_parents_ptr, slot as u64, org) };
         c = c + 1u32
     }
+    }
 }
 
 #[gpu_kernel]
 #[launch_bounds(32, 11)]
 #[smem(8192)]
 #[fast_math]
-#[readonly(0, 1, 2, 3, 4, 5, 6, 7)]
+#[readonly(0, 1, 2, 3, 4, 5, 6, 7, 12)]
 pub fn beagle_reproduce_worklist(
     op_tbl_ptr: u64,
     src_offsets_ptr: u64,
@@ -2912,59 +3871,64 @@ pub fn beagle_reproduce_worklist(
     dst_lens_ptr: u64,
     dst_cmds_ptr: u64,
     counters_ptr: u64,
+    work_cnt_ptr: u64,
     seed: u64,
-    total_children: u32,
     n_partners: u32,
     n_inputs: u32,
     max_orgs: u32,
     max_cmds: u32
 ) {
+    unsafe {
     let tid = gpu_tid_x();
-    let bid = gpu_bid_x();
-    let child_id = int_shl(bid, 5u32) + tid;
-    let active = child_id < total_children;
-    let mut clen = 0u32;
-    when(active) {
-        let parent_org = gpu_ld_global_u32(work_parents_ptr, child_id as u64);
-        let s0 = gpu_ld_global_u32(src_offsets_ptr, parent_org as u64);
-        let len0 = gpu_ld_global_u32(src_lens_ptr, parent_org as u64);
-        when(len0 > 0u32 and { len0 <= 100u32 }) {
-            g_st_init(tid, int_wrapping_add(seed, int_wrapping_mul((child_id as u64) + 1u64, 6364136223846793005u64)));
-            gbuf_load_parent(tid, src_cmds_ptr, s0, len0);
-            let mut did_xover = 0u32;
-            let b_hash = g_pcg_out(g_pcg_step(int_xor(bid, seed as u32)));
-            when(n_partners > 0u32 and { g_bound_u32(b_hash, 100u32) < 30u32 }) {
-                let pi = g_rand_bound(tid, n_partners);
-                let ps0 = gpu_ld_global_u32(p_offsets_ptr, pi as u64);
-                let plen = gpu_ld_global_u32(p_lens_ptr, pi as u64);
-                did_xover = g_crossover(tid, p_cmds_ptr, ps0, plen)
-            };
-            when(did_xover == 0u32) {
-                let wpct = g_bound_u32(g_pcg_out(g_pcg_step(b_hash)), 100u32);
-                g_mutate_script_reps(tid, op_tbl_ptr, n_inputs, g_reps_from_pct(wpct), 1u32)
-            };
-            let nl = g_get_len(tid);
-            when(nl > 0u32 and { nl <= 100u32 }) { clen = nl }
-        }
-    };
-
-    let has_child = if(clen > 0u32) { 1u32 } else { 0u32 };
-    let org_idx = warp_alloc_u32(counters_ptr, 0u64, has_child, tid);
-    let valid_org = has_child != 0u32 and { org_idx < max_orgs };
-    let cmd_off = warp_alloc_u32(counters_ptr, 1u64, if(valid_org) { clen } else { 0u32 }, tid);
-    when(valid_org) {
-        if(cmd_off + clen <= max_cmds) {
-            gpu_st_global_u32(dst_offsets_ptr, org_idx as u64, cmd_off);
-            gpu_st_global_u32(dst_lens_ptr, org_idx as u64, clen);
-            let mut k = 0u32;
-            while({ k < clen }) {
-                gpu_st_global_u64(dst_cmds_ptr, (cmd_off + k) as u64, gbuf_unpack(tid, gbuf_ld(tid, k)));
-                k = k + 1u32
+    let gdim = gpu_gdim_x();
+    let n_raw = gpu_ld_global_u32(work_cnt_ptr, 0u64);
+    let total_children = if(n_raw > max_orgs) { max_orgs } else { n_raw };
+    let n_warps = int_shr(total_children + 31u32, 5u32);
+    let mut w = gpu_bid_x();
+    while({ w < n_warps }) {
+        let child_id = int_shl(w, 5u32) + tid;
+        let active = child_id < total_children;
+        let mut clen = 0u32;
+        when(active) {
+            let parent_org = gpu_ld_global_u32(work_parents_ptr, child_id as u64);
+            let s0 = gpu_ld_global_u32(src_offsets_ptr, parent_org as u64);
+            let len0 = int_and(gpu_ld_global_u32(src_lens_ptr, parent_org as u64), 65535u32);
+            when(len0 > 0u32 and { len0 <= 100u32 }) {
+                g_st_init(tid, int_wrapping_add(seed, int_wrapping_mul((child_id as u64) + 1u64, 6364136223846793005u64)));
+                gbuf_load_parent(tid, src_cmds_ptr, s0, len0);
+                let mut did_xover = 0u32;
+                let b_hash = g_pcg_out(g_pcg_step(int_xor(w, seed as u32)));
+                when(n_partners > 0u32 and { g_bound_u32(b_hash, 100u32) < 30u32 }) {
+                    let pi = g_rand_bound(tid, n_partners);
+                    let ps0 = gpu_ld_global_u32(p_offsets_ptr, pi as u64);
+                    let plen = gpu_ld_global_u32(p_lens_ptr, pi as u64);
+                    did_xover = g_crossover(tid, p_cmds_ptr, ps0, plen)
+                };
+                when(did_xover == 0u32) {
+                    let wpct = g_bound_u32(g_pcg_out(g_pcg_step(b_hash)), 100u32);
+                    g_mutate_script_reps(tid, op_tbl_ptr, n_inputs, g_reps_from_pct(wpct), 1u32)
+                };
+                let nl = g_get_len(tid);
+                when(nl > 0u32 and { nl <= 100u32 }) { clen = nl }
             }
-        } else {
-            gpu_st_global_u32(dst_offsets_ptr, org_idx as u64, 0u32);
-            gpu_st_global_u32(dst_lens_ptr, org_idx as u64, 0u32)
-        }
+        };
+
+        let has_child = if(clen > 0u32) { 1u32 } else { 0u32 };
+        let org_idx = warp_alloc_u32(counters_ptr, 0u64, has_child, tid);
+        let valid_org = has_child != 0u32 and { org_idx < max_orgs };
+        let cmd_off = warp_alloc_u32(counters_ptr, 1u64, if(valid_org) { clen } else { 0u32 }, tid);
+        when(valid_org) {
+            if(cmd_off + clen <= max_cmds) {
+                gpu_st_global_u32(dst_offsets_ptr, org_idx as u64, cmd_off);
+                let packed_len = gbuf_unpack_and_tier(tid, dst_cmds_ptr, cmd_off, clen);
+                gpu_st_global_u32(dst_lens_ptr, org_idx as u64, packed_len)
+            } else {
+                gpu_st_global_u32(dst_offsets_ptr, org_idx as u64, 0u32);
+                gpu_st_global_u32(dst_lens_ptr, org_idx as u64, 0u32)
+            }
+        };
+        w = w + gdim
+    }
     }
 }
 
@@ -2982,11 +3946,12 @@ pub fn beagle_extract_scripts(
     idx0: u32,
     idx1: u32
 ) {
+    unsafe {
     let tid = gpu_tid_x();
     when(tid < 104u32) {
         if(idx0 != NONE_U32) {
             let s0 = gpu_ld_global_u32(offsets_ptr, idx0 as u64);
-            let l0 = gpu_ld_global_u32(lens_ptr, idx0 as u64);
+            let l0 = int_and(gpu_ld_global_u32(lens_ptr, idx0 as u64), 65535u32);
             when(tid == 0u32) { gpu_st_global_u32(out_lens_ptr, 0u64, l0) };
             when(tid < l0) { gpu_st_global_u64(out_cmds_ptr, tid as u64, gpu_ld_global_u64(cmds_ptr, (s0 + tid) as u64)) }
         } else {
@@ -2994,12 +3959,13 @@ pub fn beagle_extract_scripts(
         };
         if(idx1 != NONE_U32) {
             let s1 = gpu_ld_global_u32(offsets_ptr, idx1 as u64);
-            let l1 = gpu_ld_global_u32(lens_ptr, idx1 as u64);
+            let l1 = int_and(gpu_ld_global_u32(lens_ptr, idx1 as u64), 65535u32);
             when(tid == 0u32) { gpu_st_global_u32(out_lens_ptr, 1u64, l1) };
             when(tid < l1) { gpu_st_global_u64(out_cmds_ptr, (104u32 + tid) as u64, gpu_ld_global_u64(cmds_ptr, (s1 + tid) as u64)) }
         } else {
             when(tid == 0u32) { gpu_st_global_u32(out_lens_ptr, 1u64, 0u32) }
         }
+    }
     }
 }
 
@@ -3020,6 +3986,7 @@ pub fn beagle_inject_scripts(
     max_orgs: u32,
     max_cmds: u32
 ) {
+    unsafe {
     let tid = gpu_tid_x();
     when(tid < n_inject) {
         let org = base_org + tid;
@@ -3029,14 +3996,31 @@ pub fn beagle_inject_scripts(
         let dst_off = base_cmd + off;
         when(org < max_orgs and { dst_off + len <= max_cmds }) {
             gpu_st_global_u32(dst_offsets_ptr, org as u64, dst_off);
-            gpu_st_global_u32(dst_lens_ptr, org as u64, len);
             gpu_st_global_u32(dst_scores_ptr, org as u64, sc);
+            let mut sp = 0i32;
+            let mut max_sp = 0i32;
+            let mut ok = 1u32;
+            let mut cp = 0u32;
             let mut k = 0u32;
             while({ k < len }) {
-                gpu_st_global_u64(dst_cmds_ptr, (dst_off + k) as u64, gpu_ld_global_u64(in_cmds_ptr, (off + k) as u64));
+                let cmd = gpu_ld_global_u64(in_cmds_ptr, (off + k) as u64);
+                let op = g_cmd_op(cmd);
+                when(sp < g_op_min_stack(op)) { ok = 0u32 };
+                sp = sp + g_op_se(op);
+                when(sp > max_sp) { max_sp = sp };
+                when(op == OP_COPY) { cp = cp + 1u32 };
+                gpu_st_global_u64(dst_cmds_ptr, (dst_off + k) as u64, cmd);
                 k = k + 1u32
-            }
+            };
+            let tier = if(ok == 0u32 or { sp <= 0i32 } or { len == 0u32 } or { len > 100u32 }) { 0u32 }
+                else if(max_sp <= 5i32 and { cp <= 4u32 }) { 1u32 }
+                else if(max_sp <= 8i32 and { cp <= 4u32 }) { 2u32 }
+                else if(max_sp <= 8i32 and { cp <= 8u32 }) { 3u32 }
+                else if(max_sp <= 16i32 and { cp <= 8u32 }) { 4u32 }
+                else { 5u32 };
+            gpu_st_global_u32(dst_lens_ptr, org as u64, int_or(len, int_shl(tier, 16u32)))
         }
+    }
     }
 }
 
@@ -3058,9 +4042,15 @@ pub struct GpuColonyDev {
     fn_corr_1x: CudaFunc,
     fn_corr_2x: CudaFunc,
     fn_corr_4x: CudaFunc,
+    fn_corr_mid_wl: CudaFunc,
+    fn_corr_slow_wl: CudaFunc,
+    fn_corr_deep_wl: CudaFunc,
     fn_std_1x: CudaFunc,
     fn_std_2x: CudaFunc,
     fn_std_4x: CudaFunc,
+    fn_std_mid_wl: CudaFunc,
+    fn_std_slow_wl: CudaFunc,
+    fn_std_deep_wl: CudaFunc,
     fn_red1: CudaFunc,
     fn_red2: CudaFunc,
     fn_sample: CudaFunc,
@@ -3109,6 +4099,7 @@ pub struct GpuColonyDev {
     h_in_b: PinnedBuf,
     h_tgt_a: PinnedBuf,
     h_tgt_b: PinnedBuf,
+    h_stage: PinnedBuf,
     io_slot: usize
 }
 impl Use<[0, 1]> for GpuColonyDev {}
@@ -3165,9 +4156,15 @@ fn open_dev(ordinal: i32, max_exps: usize, max_inputs: usize, cap_orgs: usize, c
     let fn_corr_1x = match(module.get_func("beagle_eval_corr_res_1x")) { Ok(f) => f, Err(rc) => return(Err(str_cat(("missing beagle_eval_corr_res_1x: ", rc as i64))), @open_dev) };
     let fn_corr_2x = match(module.get_func("beagle_eval_corr_res_2x")) { Ok(f) => f, Err(rc) => return(Err(str_cat(("missing beagle_eval_corr_res_2x: ", rc as i64))), @open_dev) };
     let fn_corr_4x = match(module.get_func("beagle_eval_corr_res_4x")) { Ok(f) => f, Err(rc) => return(Err(str_cat(("missing beagle_eval_corr_res_4x: ", rc as i64))), @open_dev) };
+    let fn_corr_mid_wl = match(module.get_func("beagle_eval_corr_mid_wl")) { Ok(f) => f, Err(rc) => return(Err(str_cat(("missing beagle_eval_corr_mid_wl: ", rc as i64))), @open_dev) };
+    let fn_corr_slow_wl = match(module.get_func("beagle_eval_corr_slow_wl")) { Ok(f) => f, Err(rc) => return(Err(str_cat(("missing beagle_eval_corr_slow_wl: ", rc as i64))), @open_dev) };
+    let fn_corr_deep_wl = match(module.get_func("beagle_eval_corr_deep_wl")) { Ok(f) => f, Err(rc) => return(Err(str_cat(("missing beagle_eval_corr_deep_wl: ", rc as i64))), @open_dev) };
     let fn_std_1x = match(module.get_func("beagle_eval_std_res_1x")) { Ok(f) => f, Err(rc) => return(Err(str_cat(("missing beagle_eval_std_res_1x: ", rc as i64))), @open_dev) };
     let fn_std_2x = match(module.get_func("beagle_eval_std_res_2x")) { Ok(f) => f, Err(rc) => return(Err(str_cat(("missing beagle_eval_std_res_2x: ", rc as i64))), @open_dev) };
     let fn_std_4x = match(module.get_func("beagle_eval_std_res_4x")) { Ok(f) => f, Err(rc) => return(Err(str_cat(("missing beagle_eval_std_res_4x: ", rc as i64))), @open_dev) };
+    let fn_std_mid_wl = match(module.get_func("beagle_eval_std_mid_wl")) { Ok(f) => f, Err(rc) => return(Err(str_cat(("missing beagle_eval_std_mid_wl: ", rc as i64))), @open_dev) };
+    let fn_std_slow_wl = match(module.get_func("beagle_eval_std_slow_wl")) { Ok(f) => f, Err(rc) => return(Err(str_cat(("missing beagle_eval_std_slow_wl: ", rc as i64))), @open_dev) };
+    let fn_std_deep_wl = match(module.get_func("beagle_eval_std_deep_wl")) { Ok(f) => f, Err(rc) => return(Err(str_cat(("missing beagle_eval_std_deep_wl: ", rc as i64))), @open_dev) };
     let fn_red1 = match(module.get_func("beagle_reduce_front_p1")) { Ok(f) => f, Err(rc) => return(Err(str_cat(("missing beagle_reduce_front_p1: ", rc as i64))), @open_dev) };
     let fn_red2 = match(module.get_func("beagle_reduce_front_p2")) { Ok(f) => f, Err(rc) => return(Err(str_cat(("missing beagle_reduce_front_p2: ", rc as i64))), @open_dev) };
     let fn_sample = match(module.get_func("beagle_sample_meta")) { Ok(f) => f, Err(rc) => return(Err(str_cat(("missing beagle_sample_meta: ", rc as i64))), @open_dev) };
@@ -3212,6 +4209,7 @@ fn open_dev(ordinal: i32, max_exps: usize, max_inputs: usize, cap_orgs: usize, c
     let h_in_b = match(PinnedBuf::alloc(max_exps * max_inputs * 4)) { Ok(b) => b, Err(rc) => return(Err(str_cat(("alloc h_in_b: ", rc as i64))), @open_dev) };
     let h_tgt_a = match(PinnedBuf::alloc(max_exps * 4)) { Ok(b) => b, Err(rc) => return(Err(str_cat(("alloc h_tgt_a: ", rc as i64))), @open_dev) };
     let h_tgt_b = match(PinnedBuf::alloc(max_exps * 4)) { Ok(b) => b, Err(rc) => return(Err(str_cat(("alloc h_tgt_b: ", rc as i64))), @open_dev) };
+    let h_stage = match(PinnedBuf::alloc(65536)) { Ok(b) => b, Err(rc) => return(Err(str_cat(("alloc h_stage: ", rc as i64))), @open_dev) };
 
     // Upload OpTable ONCE!
     let mut flat_tbl: Vec<u32> = Vec::with_capacity(396);
@@ -3223,7 +4221,9 @@ fn open_dev(ordinal: i32, max_exps: usize, max_inputs: usize, cap_orgs: usize, c
     Ok(GpuColonyDev {
         ordinal: ordinal, device_name: dev_name, ctx: ctx, module: module,
         fn_init: fn_init, fn_corr_1x: fn_corr_1x, fn_corr_2x: fn_corr_2x, fn_corr_4x: fn_corr_4x,
-        fn_std_1x: fn_std_1x, fn_std_2x: fn_std_2x, fn_std_4x: fn_std_4x, fn_red1: fn_red1, fn_red2: fn_red2,
+        fn_corr_mid_wl: fn_corr_mid_wl, fn_corr_slow_wl: fn_corr_slow_wl, fn_corr_deep_wl: fn_corr_deep_wl,
+        fn_std_1x: fn_std_1x, fn_std_2x: fn_std_2x, fn_std_4x: fn_std_4x,
+        fn_std_mid_wl: fn_std_mid_wl, fn_std_slow_wl: fn_std_slow_wl, fn_std_deep_wl: fn_std_deep_wl, fn_red1: fn_red1, fn_red2: fn_red2,
         fn_sample: fn_sample, fn_count: fn_count, fn_pack: fn_pack,
         fn_rep_front: fn_rep_front, fn_plan_layers: fn_plan_layers, fn_rep_worklist: fn_rep_worklist,
         fn_extract: fn_extract, fn_inject: fn_inject,
@@ -3238,21 +4238,22 @@ fn open_dev(ordinal: i32, max_exps: usize, max_inputs: usize, cap_orgs: usize, c
         d_p_idxs: d_p_idxs, d_p_offsets: d_p_offsets, d_p_lens: d_p_lens, d_p_cmds: d_p_cmds, d_p_counter: d_p_counter,
         d_ext_lens: d_ext_lens, d_ext_cmds: d_ext_cmds,
         d_inj_offsets: d_inj_offsets, d_inj_lens: d_inj_lens, d_inj_scores: d_inj_scores, d_inj_cmds: d_inj_cmds,
-        h_in_a: h_in_a, h_in_b: h_in_b, h_tgt_a: h_tgt_a, h_tgt_b: h_tgt_b, io_slot: 0
+        h_in_a: h_in_a, h_in_b: h_in_b, h_tgt_a: h_tgt_a, h_tgt_b: h_tgt_b, h_stage: h_stage, io_slot: 0
     })
 }
 
 fn close_dev(dev: GpuColonyDev) {
     let GpuColonyDev {
         ordinal: _, device_name: _, ctx, module,
-        fn_init: _, fn_corr_1x: _, fn_corr_2x: _, fn_corr_4x: _, fn_std_1x: _, fn_std_2x: _, fn_std_4x: _, fn_red1: _, fn_red2: _,
+        fn_init: _, fn_corr_1x: _, fn_corr_2x: _, fn_corr_4x: _, fn_corr_mid_wl: _, fn_corr_slow_wl: _, fn_corr_deep_wl: _,
+        fn_std_1x: _, fn_std_2x: _, fn_std_4x: _, fn_std_mid_wl: _, fn_std_slow_wl: _, fn_std_deep_wl: _, fn_red1: _, fn_red2: _,
         fn_sample: _, fn_count: _, fn_pack: _, fn_rep_front: _, fn_plan_layers: _, fn_rep_worklist: _, fn_extract: _, fn_inject: _,
         buf_a, buf_b, cur: _, count: _, cmd_used: _, cap_orgs: _, cap_cmds: _,
         d_scores, d_counters, d_optbl, d_inputs, d_targets, d_partial, d_front_out,
         d_samples, d_front_idx, d_layer_cuts, d_layer_counts, d_layer_targets,
         d_front_orgs, d_front_prefix, d_work_parents, d_work_cnt, d_p_idxs, d_p_offsets, d_p_lens, d_p_cmds, d_p_counter,
         d_ext_lens, d_ext_cmds, d_inj_offsets, d_inj_lens, d_inj_scores, d_inj_cmds,
-        h_in_a, h_in_b, h_tgt_a, h_tgt_b, io_slot: _
+        h_in_a, h_in_b, h_tgt_a, h_tgt_b, h_stage, io_slot: _
     } = dev;
     let _ = ctx.set_current();
     free_colony_buf(buf_a); free_colony_buf(buf_b);
@@ -3265,7 +4266,7 @@ fn close_dev(dev: GpuColonyDev) {
     let _ = d_p_idxs.free(); let _ = d_p_offsets.free(); let _ = d_p_lens.free(); let _ = d_p_cmds.free(); let _ = d_p_counter.free();
     let _ = d_ext_lens.free(); let _ = d_ext_cmds.free();
     let _ = d_inj_offsets.free(); let _ = d_inj_lens.free(); let _ = d_inj_scores.free(); let _ = d_inj_cmds.free();
-    let _ = h_in_a.free(); let _ = h_in_b.free(); let _ = h_tgt_a.free(); let _ = h_tgt_b.free();
+    let _ = h_in_a.free(); let _ = h_in_b.free(); let _ = h_tgt_a.free(); let _ = h_tgt_b.free(); let _ = h_stage.free();
     let _ = module.unload();
     let _ = ctx.destroy(); ()
 }
@@ -3398,8 +4399,10 @@ pub fn gpu_init_colony(pool: &mut GpuColonyPool, total_orgs: usize, seed: u64, n
 }
 
 fn pick_vm_tier(req: usize, n_exps: usize) -> usize {
-    if(req == 1 or { req == 2 } or { req == 4 }) { req }
-    else if(n_exps >= 128 and { (n_exps % 4) == 0 }) { 4 }
+    if(req == 4 and { n_exps == 512 }) { 4 }
+    else if(req == 2 and { (n_exps % 2) == 0 }) { 2 }
+    else if(req == 1) { 1 }
+    else if(n_exps == 512) { 4 }
     else if(n_exps >= 64 and { (n_exps % 2) == 0 }) { 2 }
     else { 1 }
 }
@@ -3457,31 +4460,113 @@ pub fn gpu_score_colony_launch(pool: &mut GpuColonyPool, inputs: &Vec<f32>, targ
             match(h_in.upload_async(dev.d_inputs.dptr, in_bytes)) { Ok(_) => (), Err(rc) => free_vec(&mut targets_up); return(Err(str_cat(("upload inputs: ", rc as i64))), @gpu_score_colony_launch) };
             match(h_tgt.upload_async(dev.d_targets.dptr, tgt_bytes)) { Ok(_) => (), Err(rc) => free_vec(&mut targets_up); return(Err(str_cat(("upload targets: ", rc as i64))), @gpu_score_colony_launch) };
             let b = active_buf(&*dev);
-            let func = if(use_corr) {
-                if(tier == 4) { dev.fn_corr_4x } else if(tier == 2) { dev.fn_corr_2x } else { dev.fn_corr_1x }
-            } else {
-                if(tier == 4) { dev.fn_std_4x } else if(tier == 2) { dev.fn_std_2x } else { dev.fn_std_1x }
-            };
-            let mut off = 0usize;
-            while({ off < dev.count }) {
-                let chunk = if(dev.count - off > 2000000) { 2000000 } else { dev.count - off };
-                let rc_l = if(use_corr) {
-                    let mut params = Vec::from_array([
-                        b.d_offsets.dptr, b.d_lens.dptr, b.d_cmds.dptr,
-                        dev.d_inputs.dptr, dev.d_targets.dptr, dev.d_scores.dptr,
-                        n_inputs as u64, n_exps as u64, off as u64, t_ss_bits as u64
-                    ]);
-                    func.launch_1d(chunk as u32, bdim as u32, 0u32, &mut params)
-                } else {
-                    let mut params = Vec::from_array([
-                        b.d_offsets.dptr, b.d_lens.dptr, b.d_cmds.dptr,
-                        dev.d_inputs.dptr, dev.d_targets.dptr, dev.d_scores.dptr,
-                        n_inputs as u64, n_exps as u64, off as u64
-                    ]);
-                    func.launch_1d(chunk as u32, bdim as u32, 0u32, &mut params)
+            if(tier == 4) {
+                match(gpu_zero_u32_async(dev.d_work_cnt.dptr, 4)) { Ok(_) => (), Err(rc) => free_vec(&mut targets_up); return(Err(str_cat(("zero wl_cnt: ", rc as i64))), @gpu_score_colony_launch) };
+                let mut off = 0usize;
+                while({ off < dev.count }) {
+                    let chunk = if(dev.count - off > 2000000) { 2000000 } else { dev.count - off };
+                    let rc_l = if(use_corr) {
+                        let mut params = Vec::from_array([
+                            b.d_offsets.dptr, b.d_lens.dptr, b.d_cmds.dptr,
+                            dev.d_inputs.dptr, dev.d_targets.dptr, dev.d_scores.dptr,
+                            dev.d_work_parents.dptr, dev.d_work_cnt.dptr,
+                            n_exps as u64, off as u64, t_ss_bits as u64, dev.cap_orgs as u64
+                        ]);
+                        dev.fn_corr_4x.launch_1d(chunk as u32, bdim as u32, 0u32, &mut params)
+                    } else {
+                        let mut params = Vec::from_array([
+                            b.d_offsets.dptr, b.d_lens.dptr, b.d_cmds.dptr,
+                            dev.d_inputs.dptr, dev.d_targets.dptr, dev.d_scores.dptr,
+                            dev.d_work_parents.dptr, dev.d_work_cnt.dptr,
+                            n_exps as u64, off as u64, dev.cap_orgs as u64
+                        ]);
+                        dev.fn_std_4x.launch_1d(chunk as u32, bdim as u32, 0u32, &mut params)
+                    };
+                    match(rc_l) { Ok(_) => (), Err(rc) => free_vec(&mut targets_up); return(Err(str_cat(("launch score4x: ", rc as i64))), @gpu_score_colony_launch) };
+                    off = off + chunk
                 };
-                match(rc_l) { Ok(_) => (), Err(rc) => free_vec(&mut targets_up); return(Err(str_cat(("launch score: ", rc as i64))), @gpu_score_colony_launch) };
-                off = off + chunk
+                // Zero-sync persistent worklist kernels on the same CUDA stream (2us exit when empty!)
+                let rc_m = if(use_corr) {
+                    let mut pm = Vec::from_array([
+                        b.d_offsets.dptr, b.d_lens.dptr, b.d_cmds.dptr,
+                        dev.d_inputs.dptr, dev.d_targets.dptr, dev.d_scores.dptr,
+                        dev.d_work_parents.dptr, dev.d_work_cnt.dptr,
+                        n_exps as u64, t_ss_bits as u64, dev.cap_orgs as u64
+                    ]);
+                    dev.fn_corr_mid_wl.launch_1d(544u32, bdim as u32, 0u32, &mut pm)
+                } else {
+                    let mut pm = Vec::from_array([
+                        b.d_offsets.dptr, b.d_lens.dptr, b.d_cmds.dptr,
+                        dev.d_inputs.dptr, dev.d_targets.dptr, dev.d_scores.dptr,
+                        dev.d_work_parents.dptr, dev.d_work_cnt.dptr,
+                        n_exps as u64, dev.cap_orgs as u64
+                    ]);
+                    dev.fn_std_mid_wl.launch_1d(544u32, bdim as u32, 0u32, &mut pm)
+                };
+                match(rc_m) { Ok(_) => (), Err(rc) => free_vec(&mut targets_up); return(Err(str_cat(("launch mid_wl: ", rc as i64))), @gpu_score_colony_launch) };
+                let rc_s = if(use_corr) {
+                    let mut ps = Vec::from_array([
+                        b.d_offsets.dptr, b.d_lens.dptr, b.d_cmds.dptr,
+                        dev.d_inputs.dptr, dev.d_targets.dptr, dev.d_scores.dptr,
+                        dev.d_work_parents.dptr, dev.d_work_cnt.dptr,
+                        n_exps as u64, t_ss_bits as u64, dev.cap_orgs as u64
+                    ]);
+                    dev.fn_corr_slow_wl.launch_1d(340u32, bdim as u32, 0u32, &mut ps)
+                } else {
+                    let mut ps = Vec::from_array([
+                        b.d_offsets.dptr, b.d_lens.dptr, b.d_cmds.dptr,
+                        dev.d_inputs.dptr, dev.d_targets.dptr, dev.d_scores.dptr,
+                        dev.d_work_parents.dptr, dev.d_work_cnt.dptr,
+                        n_exps as u64, dev.cap_orgs as u64
+                    ]);
+                    dev.fn_std_slow_wl.launch_1d(340u32, bdim as u32, 0u32, &mut ps)
+                };
+                match(rc_s) { Ok(_) => (), Err(rc) => free_vec(&mut targets_up); return(Err(str_cat(("launch slow_wl: ", rc as i64))), @gpu_score_colony_launch) };
+                let rc_d = if(use_corr) {
+                    let mut pd = Vec::from_array([
+                        b.d_offsets.dptr, b.d_lens.dptr, b.d_cmds.dptr,
+                        dev.d_inputs.dptr, dev.d_targets.dptr, dev.d_scores.dptr,
+                        dev.d_work_parents.dptr, dev.d_work_cnt.dptr,
+                        n_exps as u64, t_ss_bits as u64, dev.cap_orgs as u64
+                    ]);
+                    dev.fn_corr_deep_wl.launch_1d(272u32, bdim as u32, 0u32, &mut pd)
+                } else {
+                    let mut pd = Vec::from_array([
+                        b.d_offsets.dptr, b.d_lens.dptr, b.d_cmds.dptr,
+                        dev.d_inputs.dptr, dev.d_targets.dptr, dev.d_scores.dptr,
+                        dev.d_work_parents.dptr, dev.d_work_cnt.dptr,
+                        n_exps as u64, dev.cap_orgs as u64
+                    ]);
+                    dev.fn_std_deep_wl.launch_1d(272u32, bdim as u32, 0u32, &mut pd)
+                };
+                match(rc_d) { Ok(_) => (), Err(rc) => free_vec(&mut targets_up); return(Err(str_cat(("launch deep_wl: ", rc as i64))), @gpu_score_colony_launch) }
+            } else {
+                let func = if(use_corr) {
+                    if(tier == 2) { dev.fn_corr_2x } else { dev.fn_corr_1x }
+                } else {
+                    if(tier == 2) { dev.fn_std_2x } else { dev.fn_std_1x }
+                };
+                let mut off = 0usize;
+                while({ off < dev.count }) {
+                    let chunk = if(dev.count - off > 2000000) { 2000000 } else { dev.count - off };
+                    let rc_l = if(use_corr) {
+                        let mut params = Vec::from_array([
+                            b.d_offsets.dptr, b.d_lens.dptr, b.d_cmds.dptr,
+                            dev.d_inputs.dptr, dev.d_targets.dptr, dev.d_scores.dptr,
+                            n_inputs as u64, n_exps as u64, off as u64, t_ss_bits as u64
+                        ]);
+                        func.launch_1d(chunk as u32, bdim as u32, 0u32, &mut params)
+                    } else {
+                        let mut params = Vec::from_array([
+                            b.d_offsets.dptr, b.d_lens.dptr, b.d_cmds.dptr,
+                            dev.d_inputs.dptr, dev.d_targets.dptr, dev.d_scores.dptr,
+                            n_inputs as u64, n_exps as u64, off as u64
+                        ]);
+                        func.launch_1d(chunk as u32, bdim as u32, 0u32, &mut params)
+                    };
+                    match(rc_l) { Ok(_) => (), Err(rc) => free_vec(&mut targets_up); return(Err(str_cat(("launch score: ", rc as i64))), @gpu_score_colony_launch) };
+                    off = off + chunk
+                }
             }
         }
     };
@@ -3504,6 +4589,73 @@ pub fn gpu_score_colony_sync(pool: &GpuColonyPool) -> Result<(), String> {
 pub fn gpu_score_colony(pool: &mut GpuColonyPool, inputs: &Vec<f32>, targets: &Vec<f32>, n_inputs: usize, n_exps: usize, use_corr: Bool) -> Result<(), String> {
     match(gpu_score_colony_launch(pool, inputs, targets, n_inputs, n_exps, use_corr)) { Ok(_) => (), Err(e) => return(Err(e), @gpu_score_colony) };
     gpu_score_colony_sync(&*pool)
+}
+
+pub fn gpu_reduce_and_sample_launch(
+    pool: &GpuColonyPool,
+    near_perf: i32,
+    sample_seed: u64,
+    per_gpu_samples: usize
+) -> Result<(), String> {
+    let ng = pool.devs.len();
+    let ns = if(per_gpu_samples > TOTAL_SAMPLES_N) { TOTAL_SAMPLES_N } else { per_gpu_samples };
+    for_n(ng) { g =>
+        let dev = &pool.devs[g];
+        when(dev.count > 0) {
+            match(dev.ctx.set_current()) { Ok(_) => (), Err(rc) => return(Err(str_cat(("set_current rs: ", rc as i64))), @gpu_reduce_and_sample_launch) };
+            let b = active_buf(dev);
+            let mut p1 = Vec::from_array([b.d_lens.dptr, dev.d_scores.dptr, dev.d_partial.dptr, dev.count as u64, i32_to_u32_bits(near_perf) as u64]);
+            match(dev.fn_red1.launch_1d(REDUCE_BLOCKS as u32, 32u32, 0u32, &mut p1)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("launch red1: ", rc as i64))), @gpu_reduce_and_sample_launch) };
+            let mut p2 = Vec::from_array([dev.d_partial.dptr, dev.d_front_out.dptr, REDUCE_BLOCKS as u64]);
+            match(dev.fn_red2.launch_1d(1u32, 128u32, 0u32, &mut p2)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("launch red2: ", rc as i64))), @gpu_reduce_and_sample_launch) };
+            when(ns > 0) {
+                let gseed = int_wrapping_add(sample_seed, int_wrapping_mul((g as u64) + 1u64, 6364136223846793005u64));
+                let grid = ((ns + 127) / 128) as u32;
+                let mut ps = Vec::from_array([b.d_lens.dptr, dev.d_scores.dptr, dev.d_samples.dptr, gseed, dev.count as u64, ns as u64]);
+                match(dev.fn_sample.launch_1d(grid, 128u32, 0u32, &mut ps)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("launch samp: ", rc as i64))), @gpu_reduce_and_sample_launch) }
+            }
+        }
+    };
+    Ok(())
+}
+
+pub fn gpu_reduce_and_sample_sync(
+    pool: &GpuColonyPool,
+    per_gpu_samples: usize
+) -> Result<(Vec<ReduceOut>, Vec<Vec<u32>>), String> {
+    let ng = pool.devs.len();
+    let ns = if(per_gpu_samples > TOTAL_SAMPLES_N) { TOTAL_SAMPLES_N } else { per_gpu_samples };
+    let mut outs: Vec<ReduceOut> = Vec::with_capacity(ng);
+    let mut samps: Vec<Vec<u32>> = Vec::with_capacity(ng);
+    let mut raw = Vec::filled(208, 0u32);
+    for_n(ng) { g =>
+        let dev = &pool.devs[g];
+        let mut bl = [1i32; 101];
+        let mut bi = [NONE_U32; 101];
+        if(dev.count == 0) {
+            Vec::push(&mut outs, ReduceOut { best_by_len: bl, best_idx_by_len: bi, best_sc: -2147483647i32, best_len: 101u32, best_idx: NONE_U32, short_len: 101u32, short_sc: -2147483647i32, short_idx: NONE_U32 });
+            Vec::push(&mut samps, Vec::new())
+        } else {
+            match(dev.ctx.set_current()) { Ok(_) => (), Err(rc) => free_vec(&mut raw); return(Err(str_cat(("set_current rs dl: ", rc as i64))), @gpu_reduce_and_sample_sync) };
+            match(dev.ctx.sync()) { Ok(_) => (), Err(rc) => free_vec(&mut raw); return(Err(str_cat(("sync rs: ", rc as i64))), @gpu_reduce_and_sample_sync) };
+            match(dev.d_front_out.download_u32(&mut raw)) { Ok(_) => (), Err(rc) => free_vec(&mut raw); return(Err(str_cat(("dl red: ", rc as i64))), @gpu_reduce_and_sample_sync) };
+            for_n(101) { l => bl[l] = u32_to_i32_bits(raw[l * 2]); bi[l] = raw[l * 2 + 1] };
+            Vec::push(&mut outs, ReduceOut {
+                best_by_len: bl, best_idx_by_len: bi,
+                best_sc: u32_to_i32_bits(raw[202]), best_len: raw[203], best_idx: raw[204],
+                short_len: raw[205], short_sc: u32_to_i32_bits(raw[206]), short_idx: raw[207]
+            });
+            if(ns > 0) {
+                let mut buf = Vec::filled(ns * 3, 0u32);
+                match(dev.d_samples.download_u32(&mut buf)) { Ok(_) => (), Err(rc) => free_vec(&mut raw); free_vec(&mut buf); return(Err(str_cat(("dl samp: ", rc as i64))), @gpu_reduce_and_sample_sync) };
+                Vec::push(&mut samps, buf)
+            } else {
+                Vec::push(&mut samps, Vec::new())
+            }
+        }
+    };
+    free_vec(&mut raw);
+    Ok((outs, samps))
 }
 
 pub fn gpu_reduce_front(pool: &GpuColonyPool, near_perf: i32) -> Result<Vec<ReduceOut>, String> {
@@ -3543,20 +4695,23 @@ pub fn gpu_reduce_front(pool: &GpuColonyPool, near_perf: i32) -> Result<Vec<Redu
     Ok(outs)
 }
 
-pub fn gpu_extract_pair(dev: &GpuColonyDev, idx0: u32, idx1: u32) -> Result<(Vec<u64>, Vec<u64>), String> {
-    match(dev.ctx.set_current()) { Ok(_) => (), Err(rc) => return(Err(str_cat(("set_current ext: ", rc as i64))), @gpu_extract_pair) };
+pub fn gpu_extract_pair_launch(dev: &GpuColonyDev, idx0: u32, idx1: u32) -> Result<(), String> {
+    match(dev.ctx.set_current()) { Ok(_) => (), Err(rc) => return(Err(str_cat(("set_current ext: ", rc as i64))), @gpu_extract_pair_launch) };
     let b = active_buf(dev);
     let mut p = Vec::from_array([
         b.d_offsets.dptr, b.d_lens.dptr, b.d_cmds.dptr,
         dev.d_ext_lens.dptr, dev.d_ext_cmds.dptr, idx0 as u64, idx1 as u64
     ]);
-    match(dev.fn_extract.launch_1d(1u32, 128u32, 0u32, &mut p)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("launch ext: ", rc as i64))), @gpu_extract_pair) };
-    match(dev.ctx.sync()) { Ok(_) => (), Err(rc) => return(Err(str_cat(("sync ext: ", rc as i64))), @gpu_extract_pair) };
+    match(dev.fn_extract.launch_1d(1u32, 128u32, 0u32, &mut p)) { Ok(_) => Ok(()), Err(rc) => Err(str_cat(("launch ext: ", rc as i64))) }
+}
+
+pub fn gpu_extract_pair_download(dev: &GpuColonyDev) -> Result<(Vec<u64>, Vec<u64>), String> {
+    match(dev.ctx.set_current()) { Ok(_) => (), Err(rc) => return(Err(str_cat(("set_current ext dl: ", rc as i64))), @gpu_extract_pair_download) };
     let mut lens = Vec::from_array([0u32, 0u32]);
-    match(dev.d_ext_lens.download_u32(&mut lens)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("dl ext lens: ", rc as i64))), @gpu_extract_pair) };
+    match(dev.d_ext_lens.download_u32(&mut lens)) { Ok(_) => (), Err(rc) => free_vec(&mut lens); return(Err(str_cat(("dl ext lens: ", rc as i64))), @gpu_extract_pair_download) };
     let mut buf = Vec::filled(208, 0u64);
     let dst_addr = ptr_address(ptr_const(Vec::as_mut_ptr(&buf)));
-    match(dev.d_ext_cmds.download_raw(dst_addr, 208 * 8)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("dl ext cmds: ", rc as i64))), @gpu_extract_pair) };
+    match(unsafe { dev.d_ext_cmds.download_raw(dst_addr, 208 * 8) }) { Ok(_) => (), Err(rc) => free_vec(&mut buf); free_vec(&mut lens); return(Err(str_cat(("dl ext cmds: ", rc as i64))), @gpu_extract_pair_download) };
     let l0 = if(lens[0] <= 100u32) { lens[0] as usize } else { 0 };
     let l1 = if(lens[1] <= 100u32) { lens[1] as usize } else { 0 };
     let mut c0: Vec<u64> = Vec::with_capacity(l0);
@@ -3565,6 +4720,12 @@ pub fn gpu_extract_pair(dev: &GpuColonyDev, idx0: u32, idx1: u32) -> Result<(Vec
     for_n(l1) { k => Vec::push(&mut c1, buf[104 + k]) };
     free_vec(&mut buf); free_vec(&mut lens);
     Ok((c0, c1))
+}
+
+pub fn gpu_extract_pair(dev: &GpuColonyDev, idx0: u32, idx1: u32) -> Result<(Vec<u64>, Vec<u64>), String> {
+    match(gpu_extract_pair_launch(dev, idx0, idx1)) { Ok(_) => (), Err(e) => return(Err(e), @gpu_extract_pair) };
+    match(dev.ctx.sync()) { Ok(_) => (), Err(rc) => return(Err(str_cat(("sync ext: ", rc as i64))), @gpu_extract_pair) };
+    gpu_extract_pair_download(dev)
 }
 
 pub fn gpu_inject_hof(dev: &mut GpuColonyDev, scripts: &Vec<Vec<u64>>, scores: &Vec<i32>) -> Result<(), String> {
@@ -3591,7 +4752,7 @@ pub fn gpu_inject_hof(dev: &mut GpuColonyDev, scripts: &Vec<Vec<u64>>, scores: &
     match(dev.d_inj_scores.upload_u32(&scs)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("up inj scs: ", rc as i64))), @gpu_inject_hof) };
     when(cmds.len() > 0) {
         let src_addr = ptr_address(ptr_const(Vec::as_mut_ptr(&cmds)));
-        match(dev.d_inj_cmds.upload_raw(src_addr, cmds.len() * 8)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("up inj cmds: ", rc as i64))), @gpu_inject_hof) }
+        match(unsafe { dev.d_inj_cmds.upload_raw(src_addr, cmds.len() * 8) }) { Ok(_) => (), Err(rc) => return(Err(str_cat(("up inj cmds: ", rc as i64))), @gpu_inject_hof) }
     };
     let b = active_buf(&*dev);
     let mut p = Vec::from_array([
@@ -3638,42 +4799,45 @@ pub fn gpu_sample_meta(pool: &GpuColonyPool, seed: u64, per_gpu_samples: usize) 
     Ok(outs)
 }
 
-// Count organisms per Pareto layer across all GPUs, uploading `front_idx` & `layer_cuts` once (reused by `reproduce`!).
-pub fn gpu_count_layers(
+pub fn gpu_count_layers_launch(
     pool: &GpuColonyPool,
     dev_front_idxs: &Vec<Vec<u32>>,
     layer_cuts_flat: &Vec<i32>,
     nl: usize
-) -> Result<Vec<usize>, String> {
+) -> Result<(), String> {
     let ng = pool.devs.len();
-    let zeros = Vec::filled(32, 0u32);
     for_n(ng) { g =>
         let dev = &pool.devs[g];
         when(dev.count > 0) {
-            match(dev.ctx.set_current()) { Ok(_) => (), Err(rc) => return(Err(str_cat(("set_current cnt: ", rc as i64))), @gpu_count_layers) };
-            match(dev.d_front_idx.upload_u32(&dev_front_idxs[g])) { Ok(_) => (), Err(rc) => return(Err(str_cat(("up front_idx: ", rc as i64))), @gpu_count_layers) };
+            match(dev.ctx.set_current()) { Ok(_) => (), Err(rc) => return(Err(str_cat(("set_current cnt: ", rc as i64))), @gpu_count_layers_launch) };
+            match(dev.h_stage.upload_u32_at_async(STAGE_FRONT_IDX, dev.d_front_idx.dptr, &dev_front_idxs[g], dev_front_idxs[g].len())) { Ok(_) => (), Err(rc) => return(Err(str_cat(("up front_idx: ", rc as i64))), @gpu_count_layers_launch) };
             when(layer_cuts_flat.len() > 0) {
-                match(dev.d_layer_cuts.upload_i32(layer_cuts_flat)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("up layer_cuts: ", rc as i64))), @gpu_count_layers) }
+                match(dev.h_stage.upload_i32_at_async(STAGE_LAYER_CUTS, dev.d_layer_cuts.dptr, layer_cuts_flat, layer_cuts_flat.len())) { Ok(_) => (), Err(rc) => return(Err(str_cat(("up layer_cuts: ", rc as i64))), @gpu_count_layers_launch) }
             };
-            match(dev.d_layer_counts.upload_u32(&zeros)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("up layer_counts: ", rc as i64))), @gpu_count_layers) };
+            match(gpu_zero_u32_async(dev.d_layer_counts.dptr, 32)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("up layer_counts: ", rc as i64))), @gpu_count_layers_launch) };
             let b = active_buf(dev);
-            let mut grid = ((dev.count + 31) / 32) as u32;
-            when(grid > 1024u32) { grid = 1024u32 };
+            let mut grid = ((dev.count + 127) / 128) as u32;
+            when(grid > 544u32) { grid = 544u32 };
             let mut p = Vec::from_array([
                 b.d_lens.dptr, dev.d_scores.dptr, dev.d_front_idx.dptr, dev.d_layer_cuts.dptr, dev.d_layer_counts.dptr,
                 dev.count as u64, nl as u64
             ]);
-            match(dev.fn_count.launch_1d(grid, 32u32, 0u32, &mut p)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("launch count: ", rc as i64))), @gpu_count_layers) }
+            match(dev.fn_count.launch_1d(grid, 128u32, 0u32, &mut p)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("launch count: ", rc as i64))), @gpu_count_layers_launch) }
         }
     };
+    Ok(())
+}
+
+pub fn gpu_count_layers_sync(pool: &GpuColonyPool, nl: usize) -> Result<Vec<usize>, String> {
+    let ng = pool.devs.len();
     let mut totals = Vec::filled(if(nl > 0) { nl } else { 1 }, 0usize);
     let mut tmp = Vec::filled(32, 0u32);
     for_n(ng) { g =>
         let dev = &pool.devs[g];
         when(dev.count > 0) {
-            match(dev.ctx.set_current()) { Ok(_) => (), Err(rc) => return(Err(str_cat(("set_current cnt dl: ", rc as i64))), @gpu_count_layers) };
-            match(dev.ctx.sync()) { Ok(_) => (), Err(rc) => return(Err(str_cat(("sync count: ", rc as i64))), @gpu_count_layers) };
-            match(dev.d_layer_counts.download_u32(&mut tmp)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("dl count: ", rc as i64))), @gpu_count_layers) };
+            match(dev.ctx.set_current()) { Ok(_) => (), Err(rc) => free_vec(&mut tmp); return(Err(str_cat(("set_current cnt dl: ", rc as i64))), @gpu_count_layers_sync) };
+            match(dev.ctx.sync()) { Ok(_) => (), Err(rc) => free_vec(&mut tmp); return(Err(str_cat(("sync count: ", rc as i64))), @gpu_count_layers_sync) };
+            match(dev.d_layer_counts.download_u32(&mut tmp)) { Ok(_) => (), Err(rc) => free_vec(&mut tmp); return(Err(str_cat(("dl count: ", rc as i64))), @gpu_count_layers_sync) };
             for_n(nl) { l => totals[l] = totals[l] + (tmp[l] as usize) }
         }
     };
@@ -3681,20 +4845,29 @@ pub fn gpu_count_layers(
     Ok(totals)
 }
 
+// Count organisms per Pareto layer across all GPUs, uploading `front_idx` & `layer_cuts` once (reused by `reproduce`!).
+pub fn gpu_count_layers(
+    pool: &GpuColonyPool,
+    dev_front_idxs: &Vec<Vec<u32>>,
+    layer_cuts_flat: &Vec<i32>,
+    nl: usize
+) -> Result<Vec<usize>, String> {
+    match(gpu_count_layers_launch(pool, dev_front_idxs, layer_cuts_flat, nl)) { Ok(_) => (), Err(e) => return(Err(e), @gpu_count_layers) };
+    gpu_count_layers_sync(pool, nl)
+}
+
 // Pack elite crossover partners on GPU. On 1 GPU: 100% VRAM-resident (ZERO PCIe copy!).
 // On 2+ GPUs: packs each GPU's local slice, merges (~200 KB), and broadcasts global pool to all GPUs!
 pub fn gpu_prepare_partners(pool: &GpuColonyPool, per_gpu_idxs: &Vec<Vec<u32>>) -> Result<usize, String> {
     let ng = pool.devs.len();
-    let zeros = Vec::from_array([0u32, 0u32, 0u32, 0u32]);
     for_n(ng) { g =>
         let dev = &pool.devs[g];
         let np = per_gpu_idxs[g].len();
         when(dev.count > 0 and { np > 0 }) {
             let cap_np = if(np > MAX_PARTNERS) { MAX_PARTNERS } else { np };
             match(dev.ctx.set_current()) { Ok(_) => (), Err(rc) => return(Err(str_cat(("set_current pack: ", rc as i64))), @gpu_prepare_partners) };
-            match(dev.d_p_counter.upload_u32(&zeros)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("up pcnt: ", rc as i64))), @gpu_prepare_partners) };
-            let src_idx_addr = ptr_address(ptr_const(Vec::as_mut_ptr(&per_gpu_idxs[g])));
-            match(dev.d_p_idxs.upload_raw(src_idx_addr, cap_np * 4)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("up pidx: ", rc as i64))), @gpu_prepare_partners) };
+            match(gpu_zero_u32_async(dev.d_p_counter.dptr, 4)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("up pcnt: ", rc as i64))), @gpu_prepare_partners) };
+            match(dev.h_stage.upload_u32_at_async(STAGE_P_IDXS, dev.d_p_idxs.dptr, &per_gpu_idxs[g], cap_np)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("up pidx: ", rc as i64))), @gpu_prepare_partners) };
             let b = active_buf(dev);
             let grid = ((cap_np + 31) / 32) as u32;
             let mut p = Vec::from_array([
@@ -3730,7 +4903,7 @@ pub fn gpu_prepare_partners(pool: &GpuColonyPool, per_gpu_idxs: &Vec<Vec<u32>>) 
             match(dev.d_p_lens.download_u32(&mut ll)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("dl plens: ", rc as i64))), @gpu_prepare_partners) };
             when(used_cmds > 0) {
                 let dst_c = ptr_address(ptr_const(Vec::as_mut_ptr(&lc)));
-                match(dev.d_p_cmds.download_raw(dst_c, used_cmds * 8)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("dl pcmds: ", rc as i64))), @gpu_prepare_partners) }
+                match(unsafe { dev.d_p_cmds.download_raw(dst_c, used_cmds * 8) }) { Ok(_) => (), Err(rc) => return(Err(str_cat(("dl pcmds: ", rc as i64))), @gpu_prepare_partners) }
             };
             let base_c = g_cmds.len() as u32;
             for_n(np) { k =>
@@ -3752,12 +4925,101 @@ pub fn gpu_prepare_partners(pool: &GpuColonyPool, per_gpu_idxs: &Vec<Vec<u32>>) 
             match(dev.d_p_offsets.upload_u32(&g_offs)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("up gpoffs: ", rc as i64))), @gpu_prepare_partners) };
             match(dev.d_p_lens.upload_u32(&g_lens)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("up gplens: ", rc as i64))), @gpu_prepare_partners) };
             when(g_cmds.len() > 0) {
-                match(dev.d_p_cmds.upload_raw(src_c, g_cmds.len() * 8)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("up gpcmds: ", rc as i64))), @gpu_prepare_partners) }
+                match(unsafe { dev.d_p_cmds.upload_raw(src_c, g_cmds.len() * 8) }) { Ok(_) => (), Err(rc) => return(Err(str_cat(("up gpcmds: ", rc as i64))), @gpu_prepare_partners) }
             }
         }
     };
     free_vec(&mut g_offs); free_vec(&mut g_lens); free_vec(&mut g_cmds); free_vec(&mut cnt);
     Ok(total_p)
+}
+
+// Zero-sync async GPU-resident reproduction launch: enqueues Pass 9B-1 (`plan_layers`), Pass 9A (`rep_front`),
+// and persistent Pass 9B-2 (`rep_worklist`, reading `d_work_cnt` directly in VRAM!) back-to-back with ZERO host syncs!
+pub fn gpu_reproduce_launch(
+    pool: &mut GpuColonyPool,
+    dev_front_orgs: &Vec<Vec<u32>>,
+    dev_front_prefixes: &Vec<Vec<u32>>,
+    dev_front_totals: &Vec<u32>,
+    layer_targets_f32: &Vec<f32>,
+    nl: usize,
+    n_partners: usize,
+    seed: u64,
+    n_inputs: usize
+) -> Result<(), String> {
+    let ng = pool.devs.len();
+    for_n(ng) { g =>
+        let dev = &pool.devs[g];
+        when(dev.count > 0) {
+            match(dev.ctx.set_current()) { Ok(_) => (), Err(rc) => return(Err(str_cat(("set_current rep: ", rc as i64))), @gpu_reproduce_launch) };
+            match(gpu_zero_u32_async(dev.d_counters.dptr, 4)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("up rep cnt: ", rc as i64))), @gpu_reproduce_launch) };
+            match(gpu_zero_u32_async(dev.d_work_cnt.dptr, 4)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("up wcnt: ", rc as i64))), @gpu_reproduce_launch) };
+            when(layer_targets_f32.len() > 0) {
+                match(dev.h_stage.upload_f32_at_async(STAGE_LAYER_TGTS, dev.d_layer_targets.dptr, layer_targets_f32, layer_targets_f32.len())) { Ok(_) => (), Err(rc) => return(Err(str_cat(("up ltgt: ", rc as i64))), @gpu_reproduce_launch) }
+            };
+            let nf = dev_front_orgs[g].len();
+            let ftot = dev_front_totals[g];
+            when(nf > 0 and { ftot > 0u32 }) {
+                match(dev.h_stage.upload_u32_at_async(STAGE_FRONT_ORGS, dev.d_front_orgs.dptr, &dev_front_orgs[g], nf)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("up forgs: ", rc as i64))), @gpu_reproduce_launch) };
+                match(dev.h_stage.upload_u32_at_async(STAGE_FRONT_PRE, dev.d_front_prefix.dptr, &dev_front_prefixes[g], dev_front_prefixes[g].len())) { Ok(_) => (), Err(rc) => return(Err(str_cat(("up fpre: ", rc as i64))), @gpu_reproduce_launch) }
+            };
+            let src = active_buf(dev);
+            let dst = next_buf(dev);
+            let gseed = int_wrapping_add(seed, int_wrapping_mul((g as u64) + 1u64, 11400714819323198485u64));
+            let grid_p = ((dev.count + 255) / 256) as u32;
+            let mut pp = Vec::from_array([
+                src.d_lens.dptr, dev.d_scores.dptr, dev.d_front_idx.dptr, dev.d_layer_cuts.dptr, dev.d_layer_targets.dptr,
+                dev.d_work_parents.dptr, dev.d_work_cnt.dptr,
+                int_wrapping_add(gseed, 987654321u64), dev.count as u64, nl as u64, dev.cap_orgs as u64
+            ]);
+            match(dev.fn_plan_layers.launch_1d(grid_p, 256u32, 0u32, &mut pp)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("launch plan_layers: ", rc as i64))), @gpu_reproduce_launch) };
+
+            // Pass 9A: Front 0 children (1 GPU thread per child!)
+            when(nf > 0 and { ftot > 0u32 }) {
+                let grid_f = (ftot + GEN_BSZ - 1u32) / GEN_BSZ;
+                let mut pf = Vec::from_array([
+                    dev.d_optbl.dptr, src.d_offsets.dptr, src.d_lens.dptr, src.d_cmds.dptr,
+                    dev.d_front_orgs.dptr, dev.d_front_prefix.dptr,
+                    dev.d_p_offsets.dptr, dev.d_p_lens.dptr, dev.d_p_cmds.dptr,
+                    dst.d_offsets.dptr, dst.d_lens.dptr, dst.d_cmds.dptr, dev.d_counters.dptr,
+                    gseed, nf as u64, ftot as u64, n_partners as u64, n_inputs as u64, dev.cap_orgs as u64, dev.cap_cmds as u64
+                ]);
+                match(dev.fn_rep_front.launch_1d(grid_f, GEN_BSZ, 0u32, &mut pf)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("launch rep_front: ", rc as i64))), @gpu_reproduce_launch) }
+            };
+
+            // Pass 9B-2: Persistent zero-sync layer worklist reproduction (`748 = 68 SMs * 11 blks/SM`)!
+            let mut pw = Vec::from_array([
+                dev.d_optbl.dptr, src.d_offsets.dptr, src.d_lens.dptr, src.d_cmds.dptr,
+                dev.d_work_parents.dptr,
+                dev.d_p_offsets.dptr, dev.d_p_lens.dptr, dev.d_p_cmds.dptr,
+                dst.d_offsets.dptr, dst.d_lens.dptr, dst.d_cmds.dptr, dev.d_counters.dptr,
+                dev.d_work_cnt.dptr,
+                int_wrapping_add(gseed, 123456789u64), n_partners as u64, n_inputs as u64,
+                dev.cap_orgs as u64, dev.cap_cmds as u64
+            ]);
+            match(dev.fn_rep_worklist.launch_1d(748u32, GEN_BSZ, 0u32, &mut pw)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("launch rep_worklist: ", rc as i64))), @gpu_reproduce_launch) }
+        }
+    };
+    Ok(())
+}
+
+pub fn gpu_reproduce_sync(pool: &mut GpuColonyPool) -> Result<(), String> {
+    let ng = pool.devs.len();
+    let mut cnt = Vec::from_array([0u32, 0u32, 0u32, 0u32]);
+    for_n(ng) { g =>
+        let dev = &mut pool.devs[g];
+        when(dev.count > 0) {
+            match(dev.ctx.set_current()) { Ok(_) => (), Err(rc) => free_vec(&mut cnt); return(Err(str_cat(("set_current rep sync: ", rc as i64))), @gpu_reproduce_sync) };
+            match(dev.ctx.sync()) { Ok(_) => (), Err(rc) => free_vec(&mut cnt); return(Err(str_cat(("sync rep: ", rc as i64))), @gpu_reproduce_sync) };
+            match(dev.d_counters.download_u32(&mut cnt)) { Ok(_) => (), Err(rc) => free_vec(&mut cnt); return(Err(str_cat(("dl rep cnt: ", rc as i64))), @gpu_reproduce_sync) };
+            let new_orgs = cnt[0] as usize;
+            let new_cmds = cnt[1] as usize;
+            dev.count = if(new_orgs > dev.cap_orgs) { dev.cap_orgs } else { new_orgs };
+            dev.cmd_used = if(new_cmds > dev.cap_cmds) { dev.cap_cmds } else { new_cmds };
+            dev.cur = 1 - dev.cur
+        }
+    };
+    free_vec(&mut cnt);
+    Ok(())
 }
 
 // 100% GPU-resident reproduction: Pass 9A (Front 0, 1 thread/child) + Pass 9B (Layers 0..nl-1), then swaps double buffers!
@@ -3772,90 +5034,8 @@ pub fn gpu_reproduce(
     seed: u64,
     n_inputs: usize
 ) -> Result<(), String> {
-    let ng = pool.devs.len();
-    let zeros = Vec::from_array([0u32, 0u32, 0u32, 0u32]);
-    // 1. Launch Pass 9B-1 (`fn_plan_layers`, <0.1ms) FIRST across all GPUs so worklist count downloads immediately!
-    for_n(ng) { g =>
-        let dev = &pool.devs[g];
-        when(dev.count > 0) {
-            match(dev.ctx.set_current()) { Ok(_) => (), Err(rc) => return(Err(str_cat(("set_current rep: ", rc as i64))), @gpu_reproduce) };
-            match(dev.d_counters.upload_u32(&zeros)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("up rep cnt: ", rc as i64))), @gpu_reproduce) };
-            match(dev.d_work_cnt.upload_u32(&zeros)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("up wcnt: ", rc as i64))), @gpu_reproduce) };
-            when(layer_targets_f32.len() > 0) {
-                match(dev.d_layer_targets.upload_f32(layer_targets_f32)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("up ltgt: ", rc as i64))), @gpu_reproduce) }
-            };
-            let src = active_buf(dev);
-            let gseed = int_wrapping_add(seed, int_wrapping_mul((g as u64) + 1u64, 11400714819323198485u64));
-            let grid_p = ((dev.count + 255) / 256) as u32;
-            let mut pp = Vec::from_array([
-                src.d_lens.dptr, dev.d_scores.dptr, dev.d_front_idx.dptr, dev.d_layer_cuts.dptr, dev.d_layer_targets.dptr,
-                dev.d_work_parents.dptr, dev.d_work_cnt.dptr,
-                int_wrapping_add(gseed, 987654321u64), dev.count as u64, nl as u64, dev.cap_orgs as u64
-            ]);
-            match(dev.fn_plan_layers.launch_1d(grid_p, 256u32, 0u32, &mut pp)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("launch plan_layers: ", rc as i64))), @gpu_reproduce) }
-        }
+    match(gpu_reproduce_launch(pool, dev_front_orgs, dev_front_prefixes, dev_front_totals, layer_targets_f32, nl, n_partners, seed, n_inputs)) {
+        Ok(_) => (), Err(e) => return(Err(e), @gpu_reproduce)
     };
-    // 2. Read back compacted layer child counts (4 bytes/GPU) and launch Front 0 + Layer Worklist back-to-back!
-    let mut wcnt = Vec::from_array([0u32, 0u32, 0u32, 0u32]);
-    for_n(ng) { g =>
-        let dev = &pool.devs[g];
-        when(dev.count > 0) {
-            match(dev.ctx.set_current()) { Ok(_) => (), Err(rc) => free_vec(&mut wcnt); return(Err(str_cat(("set_current wcnt: ", rc as i64))), @gpu_reproduce) };
-            match(dev.d_work_cnt.download_u32(&mut wcnt)) { Ok(_) => (), Err(rc) => free_vec(&mut wcnt); return(Err(str_cat(("dl wcnt: ", rc as i64))), @gpu_reproduce) };
-            let src = active_buf(dev);
-            let dst = next_buf(dev);
-            let gseed = int_wrapping_add(seed, int_wrapping_mul((g as u64) + 1u64, 11400714819323198485u64));
-
-            // Pass 9A: Front 0 children (1 GPU thread per child!)
-            let nf = dev_front_orgs[g].len();
-            let ftot = dev_front_totals[g];
-            when(nf > 0 and { ftot > 0u32 }) {
-                match(dev.d_front_orgs.upload_u32(&dev_front_orgs[g])) { Ok(_) => (), Err(rc) => free_vec(&mut wcnt); return(Err(str_cat(("up forgs: ", rc as i64))), @gpu_reproduce) };
-                match(dev.d_front_prefix.upload_u32(&dev_front_prefixes[g])) { Ok(_) => (), Err(rc) => free_vec(&mut wcnt); return(Err(str_cat(("up fpre: ", rc as i64))), @gpu_reproduce) };
-                let grid_f = (ftot + GEN_BSZ - 1u32) / GEN_BSZ;
-                let mut pf = Vec::from_array([
-                    dev.d_optbl.dptr, src.d_offsets.dptr, src.d_lens.dptr, src.d_cmds.dptr,
-                    dev.d_front_orgs.dptr, dev.d_front_prefix.dptr,
-                    dev.d_p_offsets.dptr, dev.d_p_lens.dptr, dev.d_p_cmds.dptr,
-                    dst.d_offsets.dptr, dst.d_lens.dptr, dst.d_cmds.dptr, dev.d_counters.dptr,
-                    gseed, nf as u64, ftot as u64, n_partners as u64, n_inputs as u64, dev.cap_orgs as u64, dev.cap_cmds as u64
-                ]);
-                match(dev.fn_rep_front.launch_1d(grid_f, GEN_BSZ, 0u32, &mut pf)) { Ok(_) => (), Err(rc) => free_vec(&mut wcnt); return(Err(str_cat(("launch rep_front: ", rc as i64))), @gpu_reproduce) }
-            };
-
-            // Pass 9B-2: Dense 1-thread-per-child layer worklist reproduction
-            let n_work = if((wcnt[0] as usize) > dev.cap_orgs) { dev.cap_orgs as u32 } else { wcnt[0] };
-            when(n_work > 0u32) {
-                let grid_w = (n_work + GEN_BSZ - 1u32) / GEN_BSZ;
-                let mut pw = Vec::from_array([
-                    dev.d_optbl.dptr, src.d_offsets.dptr, src.d_lens.dptr, src.d_cmds.dptr,
-                    dev.d_work_parents.dptr,
-                    dev.d_p_offsets.dptr, dev.d_p_lens.dptr, dev.d_p_cmds.dptr,
-                    dst.d_offsets.dptr, dst.d_lens.dptr, dst.d_cmds.dptr, dev.d_counters.dptr,
-                    int_wrapping_add(gseed, 123456789u64), n_work as u64, n_partners as u64, n_inputs as u64,
-                    dev.cap_orgs as u64, dev.cap_cmds as u64
-                ]);
-                match(dev.fn_rep_worklist.launch_1d(grid_w, GEN_BSZ, 0u32, &mut pw)) { Ok(_) => (), Err(rc) => free_vec(&mut wcnt); return(Err(str_cat(("launch rep_worklist: ", rc as i64))), @gpu_reproduce) }
-            }
-        }
-    };
-    free_vec(&mut wcnt);
-
-    // 2. Sync all GPUs, read back new `(org_count, cmd_used)` (8 bytes!), and swap double buffers!
-    let mut cnt = Vec::from_array([0u32, 0u32, 0u32, 0u32]);
-    for_n(ng) { g =>
-        let dev = &mut pool.devs[g];
-        when(dev.count > 0) {
-            match(dev.ctx.set_current()) { Ok(_) => (), Err(rc) => return(Err(str_cat(("set_current rep sync: ", rc as i64))), @gpu_reproduce) };
-            match(dev.ctx.sync()) { Ok(_) => (), Err(rc) => return(Err(str_cat(("sync rep: ", rc as i64))), @gpu_reproduce) };
-            match(dev.d_counters.download_u32(&mut cnt)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("dl rep cnt: ", rc as i64))), @gpu_reproduce) };
-            let new_orgs = cnt[0] as usize;
-            let new_cmds = cnt[1] as usize;
-            dev.count = if(new_orgs > dev.cap_orgs) { dev.cap_orgs } else { new_orgs };
-            dev.cmd_used = if(new_cmds > dev.cap_cmds) { dev.cap_cmds } else { new_cmds };
-            dev.cur = 1 - dev.cur
-        }
-    };
-    free_vec(&mut cnt);
-    Ok(())
+    gpu_reproduce_sync(pool)
 }
